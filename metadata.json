@@ -1,0 +1,6 @@
+{
+  "name": "DiaKanban",
+  "description": "Gerenciador de tarefas simples e intuitivo em modelo Kanban com visualização por dias, status e datas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
