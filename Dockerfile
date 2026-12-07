@@ -5,7 +5,7 @@ WORKDIR /app
 
 # Copia arquivos de dependências primeiro para aproveitar cache do Docker
 COPY package.json ./
-RUN npm install
+RUN npm install --legacy-peer-deps
 
 # Copia o restante do projeto e gera o bundle de produção
 COPY . .
