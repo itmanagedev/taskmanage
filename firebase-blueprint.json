@@ -1,0 +1,282 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Perfil privado do usuário autenticado com Google, status de aprovação de acesso e papel RBAC.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID do usuário no Firebase Auth."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Nome de exibição do usuário."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "E-mail verificado da conta Google (PII restrita ao titular e administradores)."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "URL da foto de perfil do usuário."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["member", "admin"],
+          "description": "Papel RBAC do usuário (controlado exclusivamente por administradores)."
+        },
+        "accessStatus": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"],
+          "description": "Status de aprovação da solicitação de acesso ao aplicativo."
+        },
+        "requestNote": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Observação opcional enviada pelo usuário ao solicitar acesso."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp de servidor da criação do perfil."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp de servidor da última atualização do perfil."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "email",
+        "photoURL",
+        "role",
+        "accessStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminGrant": {
+      "title": "AdminGrant",
+      "description": "Registro confiável de privilégios de administrador verificado diretamente pelas regras do Firestore.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID do usuário com permissão de administrador."
+        },
+        "grantedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID do administrador que concedeu o privilégio."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp de servidor da concessão."
+        }
+      },
+      "required": ["uid", "grantedBy", "createdAt"]
+    },
+    "Task": {
+      "title": "Task",
+      "description": "Atividade do quadro Kanban pertencente exclusivamente a um usuário aprovado.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Identificador único da tarefa."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID do proprietário da tarefa."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Título objetivo da atividade."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 2000,
+          "description": "Descrição ou anotações complementares."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["todo", "in_progress", "done"],
+          "description": "Coluna de status no Kanban."
+        },
+        "dueDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "Data programada no formato YYYY-MM-DD."
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["low", "medium", "high"],
+          "description": "Prioridade da atividade."
+        },
+        "comments": {
+          "type": "array",
+          "description": "Lista limitada (máx. 50) de comentários de ações na atividade."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp de servidor da criação."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp de servidor da última modificação."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "description",
+        "status",
+        "dueDate",
+        "priority",
+        "comments",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Appointment": {
+      "title": "Appointment",
+      "description": "Compromisso ou reunião salvo na agenda privada de um usuário aprovado.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Identificador único do compromisso."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID do proprietário do compromisso."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Título da reunião ou call."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 2000,
+          "description": "Pauta ou observações."
+        },
+        "date": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "Data do compromisso no formato YYYY-MM-DD."
+        },
+        "startTime": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 5,
+          "pattern": "^\\d{2}:\\d{2}$",
+          "description": "Horário de início HH:mm."
+        },
+        "endTime": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 5,
+          "pattern": "^\\d{2}:\\d{2}$",
+          "description": "Horário de término HH:mm."
+        },
+        "attendees": {
+          "type": "array",
+          "description": "Lista limitada (máx. 20) de e-mails dos participantes."
+        },
+        "meetLink": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "URL da sala do Google Meet."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["local"],
+          "description": "Origem do compromisso armazenado no Firestore."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp de servidor da criação."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp de servidor da última modificação."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "description",
+        "date",
+        "startTime",
+        "endTime",
+        "attendees",
+        "meetLink",
+        "source",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminGrant" },
+      "description": "Registro confiável de administradores autorizados (usado pelas regras para RBAC)."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Perfil privado do usuário com status de aprovação e papel (leitura restrita ao titular ou admin)."
+    },
+    "/users/{userId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/Task" },
+      "description": "Subcoleção isolada de tarefas Kanban do usuário aprovado (inacessível inclusive a admins de outras contas)."
+    },
+    "/users/{userId}/appointments/{appointmentId}": {
+      "schema": { "$ref": "#/entities/Appointment" },
+      "description": "Subcoleção isolada de compromissos do usuário aprovado (inacessível inclusive a admins de outras contas)."
+    }
+  }
+}

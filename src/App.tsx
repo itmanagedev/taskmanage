@@ -1,5 +1,8 @@
-import { useMemo, useState } from 'react';
-import { AlertCircle, Search, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { User } from 'firebase/auth';
+import { AlertCircle, Loader2, LogOut, RefreshCw, Search, X } from 'lucide-react';
+import { AccessPendingScreen } from '@/src/components/access-pending-screen';
+import { AdminUsersView } from '@/src/components/admin-users-view';
 import { AgendaView } from '@/src/components/agenda-view';
 import { BoardSkeleton } from '@/src/components/board-skeleton';
 import { CompletedList } from '@/src/components/completed-list';
@@ -7,15 +10,28 @@ import { ConfirmActionModal } from '@/src/components/confirm-action-modal';
 import { DailyKanbanBoard } from '@/src/components/daily-kanban-board';
 import { DayStrip } from '@/src/components/day-strip';
 import { KanbanBoard } from '@/src/components/kanban-board';
+import { LoginScreen } from '@/src/components/login-screen';
 import { MeetingModal } from '@/src/components/meeting-modal';
 import { SendMeetLinkModal } from '@/src/components/send-meet-link-modal';
 import { SidebarNav } from '@/src/components/sidebar-nav';
 import { TaskModal } from '@/src/components/task-modal';
 import { ToastBanner } from '@/src/components/toast-banner';
 import { TopBar } from '@/src/components/top-bar';
+import { UserPermissionsModal } from '@/src/components/user-permissions-modal';
+import { useAdminUsers } from '@/src/hooks/use-admin-users';
 import { useAgenda } from '@/src/hooks/use-agenda';
 import { ToastFeedback, useTasks } from '@/src/hooks/use-tasks';
 import { useTheme } from '@/src/hooks/use-theme';
+import {
+  ensureUserProfile,
+  subscribeUserProfile,
+  updateOwnRequestNote,
+} from '@/src/services/firebase';
+import {
+  signInWithGoogle,
+  signOutGoogle,
+  subscribeAuthState,
+} from '@/src/services/google-auth';
 import {
   Appointment,
   AppointmentFormValues,
@@ -29,6 +45,7 @@ import {
   TaskStatus,
   ViewMode,
 } from '@/src/types/task';
+import { AccessStatus, UserProfileRecord, UserRole } from '@/src/types/user';
 import {
   addDaysISO,
   formatDateBR,
@@ -50,13 +67,100 @@ type PendingConfirmation =
   | {
       kind: 'send_meet_email';
       payload: SendMeetEmailValues;
+    }
+  | {
+      kind: 'reject_user';
+      target: UserProfileRecord;
+    }
+  | {
+      kind: 'promote_admin';
+      target: UserProfileRecord;
+    }
+  | {
+      kind: 'demote_admin';
+      target: UserProfileRecord;
     };
 
 /**
- * Aplicação principal DiaKanban — Gerenciador integrado de tarefas em modelo Kanban
- * e controle de agenda de reuniões/calls com Google Calendar, Google Meet e Gmail.
+ * Aplicação principal DiaKanban — Gerenciador multiusuário de tarefas em modelo Kanban,
+ * agenda de reuniões/calls e controle de aprovação de acesso e administradores.
  */
 export default function App() {
+  const { theme, toggleTheme } = useTheme();
+  const todayISO = getTodayISO();
+
+  // Estado de autenticação Google, perfil RBAC em tempo real e aprovação de acesso
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [profileReady, setProfileReady] = useState<boolean>(false);
+  const [userProfile, setUserProfile] = useState<UserProfileRecord | null>(null);
+  const [isSigningIn, setIsSigningIn] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [isPermissionsModalOpen, setIsPermissionsModalOpen] = useState<boolean>(false);
+
+  const initializeProfile = useCallback(async (user: User) => {
+    setProfileReady(false);
+    setAuthError(null);
+    if (!user.emailVerified) {
+      setAuthError(
+        'Sua conta Google precisa estar com o e-mail verificado para acessar o DiaKanban.'
+      );
+      await signOutGoogle();
+      return;
+    }
+    try {
+      const createdOrLoaded = await ensureUserProfile(user);
+      setUserProfile(createdOrLoaded);
+      setProfileReady(true);
+    } catch {
+      setAuthError(
+        'Não foi possível carregar o perfil da sua conta. Tente novamente em instantes.'
+      );
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = subscribeAuthState((user) => {
+      if (!active) return;
+      if (!user) {
+        setCurrentUser(null);
+        setUserProfile(null);
+        setProfileReady(false);
+        setAuthReady(true);
+        return;
+      }
+
+      setCurrentUser(user);
+      setAuthReady(true);
+      void initializeProfile(user);
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [initializeProfile]);
+
+  // Acompanha em tempo real mudanças no perfil do usuário (aprovação, revogação ou promoção a admin)
+  useEffect(() => {
+    if (!currentUser || !profileReady) return;
+    return subscribeUserProfile(
+      currentUser.uid,
+      (profile) => {
+        if (profile) {
+          setUserProfile(profile);
+        }
+      },
+      (msg) => setAuthError(msg)
+    );
+  }, [currentUser, profileReady]);
+
+  const isApproved = Boolean(
+    profileReady && userProfile && userProfile.accessStatus === AccessStatus.APPROVED
+  );
+  const isAdmin = Boolean(isApproved && userProfile?.role === UserRole.ADMIN);
+
   const {
     tasks,
     isLoading,
@@ -77,7 +181,7 @@ export default function App() {
     undoDelete,
     resetDemoTasks,
     exportTasksJSON,
-  } = useTasks();
+  } = useTasks(currentUser, isApproved);
 
   const {
     appointments,
@@ -90,17 +194,29 @@ export default function App() {
     agendaFeedback,
     clearAgendaError,
     clearAgendaFeedback,
-    connectGoogle,
-    disconnectGoogle,
+    connectWorkspace,
+    disconnectWorkspaceToken,
     syncGoogleCalendar,
     generateInstantMeetLink,
     saveAppointment,
     removeAppointment,
     sendMeetEmail,
-  } = useAgenda();
+  } = useAgenda(currentUser, isApproved);
 
-  const { theme, toggleTheme } = useTheme();
-  const todayISO = getTodayISO();
+  const {
+    users: managedUsers,
+    pendingCount: pendingAccessCount,
+    isLoadingUsers,
+    busyUserId,
+    adminError,
+    adminFeedback,
+    clearAdminError,
+    clearAdminFeedback,
+    approveUser,
+    rejectUser,
+    promoteToAdmin,
+    demoteToMember,
+  } = useAdminUsers(currentUser?.uid ?? null, isAdmin);
 
   // Estados de navegação e filtros
   const [viewMode, setViewMode] = useState<ViewMode>(ViewMode.KANBAN_STATUS);
@@ -195,6 +311,25 @@ export default function App() {
     return todayISO;
   }, [viewMode, selectedDayFilter, todayISO]);
 
+  // Se o usuário perder permissão de admin enquanto estiver na tela de Gestão de Acessos, volta ao Kanban
+  useEffect(() => {
+    if (!isAdmin && viewMode === ViewMode.ADMIN_USERS) {
+      setViewMode(ViewMode.KANBAN_STATUS);
+    }
+  }, [isAdmin, viewMode]);
+
+  // Busca em tempo real de usuários no painel administrativo
+  const searchFilteredUsers = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    if (!query) return managedUsers;
+    return managedUsers.filter(
+      (u) =>
+        u.displayName.toLowerCase().includes(query) ||
+        u.email.toLowerCase().includes(query) ||
+        u.requestNote.toLowerCase().includes(query)
+    );
+  }, [managedUsers, searchQuery]);
+
   const viewTitle = useMemo(() => {
     switch (viewMode) {
       case ViewMode.KANBAN_DAYS:
@@ -203,6 +338,8 @@ export default function App() {
         return 'Agenda de Hoje';
       case ViewMode.AGENDA:
         return 'Reuniões e Calls';
+      case ViewMode.ADMIN_USERS:
+        return 'Gestão de Acessos';
       case ViewMode.COMPLETED:
         return 'Atividades Concluídas';
       case ViewMode.KANBAN_STATUS:
@@ -230,7 +367,39 @@ export default function App() {
     return 'Histórico organizado por data de entrega';
   }, [viewMode, selectedDayFilter, todayISO]);
 
-  // Handlers de tarefas
+  // Handlers de autenticação Google
+  const handleGoogleSignIn = async () => {
+    setIsSigningIn(true);
+    setAuthError(null);
+    try {
+      await signInWithGoogle(false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('popup-closed-by-user') || msg.includes('cancelled-popup-request')) {
+        setAuthError('Login cancelado antes da conclusão. Tente novamente quando quiser.');
+      } else {
+        setAuthError('Não foi possível autenticar com o Google. Verifique se popups estão permitidos.');
+      }
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    setIsPermissionsModalOpen(false);
+    setIsTaskModalOpen(false);
+    setIsMeetingModalOpen(false);
+    setSendMeetTarget(null);
+    setPendingConfirm(null);
+    setIsMobileSidebarOpen(false);
+    setSearchQuery('');
+    setSelectedDayFilter('all');
+    setStatusFilter('all');
+    setViewMode(ViewMode.KANBAN_STATUS);
+    await signOutGoogle();
+  };
+
+  // Handlers de tarefas (erros já tratados e exibidos pelo hook useTasks)
   const handleOpenNewTask = (status = TaskStatus.TODO, dueDate?: string) => {
     setEditingTaskId(null);
     setModalInitialStatus(status);
@@ -245,9 +414,9 @@ export default function App() {
 
   const handleTaskModalSubmit = (values: TaskFormValues, existingId?: string) => {
     if (existingId) {
-      updateTask(existingId, values);
+      void updateTask(existingId, values).catch(() => {});
     } else {
-      addTask(values);
+      void addTask(values).catch(() => {});
     }
   };
 
@@ -315,6 +484,12 @@ export default function App() {
       } else if (pendingConfirm.kind === 'send_meet_email') {
         await sendMeetEmail(pendingConfirm.payload);
         setSendMeetTarget(null);
+      } else if (pendingConfirm.kind === 'reject_user') {
+        await rejectUser(pendingConfirm.target);
+      } else if (pendingConfirm.kind === 'promote_admin') {
+        await promoteToAdmin(pendingConfirm.target);
+      } else if (pendingConfirm.kind === 'demote_admin') {
+        await demoteToMember(pendingConfirm.target);
       }
       setPendingConfirm(null);
     } catch {
@@ -362,13 +537,15 @@ export default function App() {
     }
   };
 
-  // Toast unificado (prioriza toast de tarefa com Desfazer ou exibe feedback da agenda)
+  // Toast unificado (tarefa com Desfazer, agenda ou ação administrativa)
   const activeToast: ToastFeedback | null =
     toast ??
+    (adminFeedback ? { id: 'admin-feedback', message: adminFeedback } : null) ??
     (agendaFeedback ? { id: 'agenda-feedback', message: agendaFeedback } : null);
 
   const handleDismissActiveToast = () => {
     if (toast) dismissToast();
+    if (adminFeedback) clearAdminFeedback();
     if (agendaFeedback) clearAgendaFeedback();
   };
 
@@ -422,7 +599,7 @@ export default function App() {
           : 'Excluir compromisso da agenda?',
         description: isGoogle
           ? 'Esta ação removerá permanentemente o evento do seu Google Calendar e não pode ser desfeita.'
-          : 'Esta ação removerá o compromisso da sua agenda local.',
+          : 'Esta ação removerá o compromisso da sua agenda privada.',
         confirmLabel: 'Confirmar exclusão',
         tone: 'danger' as const,
         details: [
@@ -433,37 +610,179 @@ export default function App() {
           },
           {
             label: 'Origem',
-            value: isGoogle ? 'Google Calendar' : 'Agenda Local',
+            value: isGoogle ? 'Google Calendar' : 'Agenda Privada',
           },
         ],
       };
     }
 
-    const { payload } = pendingConfirm;
+    if (pendingConfirm.kind === 'send_meet_email') {
+      const { payload } = pendingConfirm;
+      return {
+        title: 'Confirmar envio do link por e-mail',
+        description:
+          'Revise os destinatários e o link da sala antes de enviar o convite usando sua conta do Gmail.',
+        confirmLabel: 'Enviar e-mail',
+        tone: 'primary' as const,
+        details: [
+          { label: 'Para', value: payload.recipients.join(', ') },
+          { label: 'Assunto', value: payload.subject },
+          { label: 'Link Meet', value: payload.meetLink },
+        ],
+      };
+    }
+
+    if (pendingConfirm.kind === 'promote_admin') {
+      const { target } = pendingConfirm;
+      return {
+        title: 'Conceder permissão de administrador?',
+        description:
+          'Este usuário poderá aprovar ou recusar novas solicitações de acesso e gerenciar permissões de administrador. As tarefas e agendas individuais continuam privadas.',
+        confirmLabel: 'Tornar administrador',
+        tone: 'primary' as const,
+        details: [
+          { label: 'Usuário', value: target.displayName },
+          { label: 'E-mail', value: target.email },
+          { label: 'Novo perfil', value: 'Administrador' },
+        ],
+      };
+    }
+
+    if (pendingConfirm.kind === 'demote_admin') {
+      const { target } = pendingConfirm;
+      return {
+        title: 'Remover permissão de administrador?',
+        description:
+          'Este usuário continuará com acesso normal às suas próprias tarefas e agenda, mas não poderá mais gerenciar solicitações ou outros administradores.',
+        confirmLabel: 'Remover admin',
+        tone: 'danger' as const,
+        details: [
+          { label: 'Usuário', value: target.displayName },
+          { label: 'E-mail', value: target.email },
+          { label: 'Novo perfil', value: 'Membro' },
+        ],
+      };
+    }
+
+    const { target } = pendingConfirm;
+    const wasApproved = target.accessStatus === AccessStatus.APPROVED;
     return {
-      title: 'Confirmar envio do link por e-mail',
-      description:
-        'Revise os destinatários e o link da sala antes de enviar o convite usando sua conta do Gmail.',
-      confirmLabel: 'Enviar e-mail',
-      tone: 'primary' as const,
+      title: wasApproved ? 'Revogar acesso do usuário?' : 'Recusar solicitação de acesso?',
+      description: wasApproved
+        ? 'O usuário perderá acesso imediato ao aplicativo e, caso seja administrador, terá esse privilégio removido.'
+        : 'A solicitação será marcada como recusada e o usuário não poderá entrar no quadro até ser aprovado posteriormente.',
+      confirmLabel: wasApproved ? 'Revogar acesso' : 'Recusar solicitação',
+      tone: 'danger' as const,
       details: [
-        { label: 'Para', value: payload.recipients.join(', ') },
-        { label: 'Assunto', value: payload.subject },
-        { label: 'Link Meet', value: payload.meetLink },
+        { label: 'Usuário', value: target.displayName },
+        { label: 'E-mail', value: target.email },
       ],
     };
   }, [pendingConfirm]);
 
-  const activeErrorMessage = viewMode === ViewMode.AGENDA ? agendaError : error;
-  const handleClearActiveError =
-    viewMode === ViewMode.AGENDA ? clearAgendaError : clearError;
-
   const isAgendaMode = viewMode === ViewMode.AGENDA;
+  const isAdminUsersMode = viewMode === ViewMode.ADMIN_USERS && isAdmin;
+
+  const activeErrorMessage = isAdminUsersMode
+    ? adminError
+    : isAgendaMode
+    ? agendaError
+    : error;
+  const handleClearActiveError = isAdminUsersMode
+    ? clearAdminError
+    : isAgendaMode
+    ? clearAgendaError
+    : clearError;
+
+  // Gate de autenticação: aguarda inicialização do Firebase Auth
+  if (!authReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-secondary)]">
+        <div className="flex items-center gap-2.5 text-sm font-medium">
+          <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-primary)]" aria-hidden="true" />
+          <span>Verificando sua sessão...</span>
+        </div>
+      </div>
+    );
+  }
+
+  // Sem usuário autenticado: exibe a tela dedicada de login com Google
+  if (!currentUser) {
+    return (
+      <LoginScreen
+        theme={theme}
+        isSigningIn={isSigningIn}
+        authError={authError}
+        onSignInGoogle={() => void handleGoogleSignIn()}
+        onToggleTheme={toggleTheme}
+      />
+    );
+  }
+
+  // Aguarda criação/validação do documento de perfil `/users/{uid}` antes de verificar aprovação
+  if (!profileReady || !userProfile) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4 bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+        {authError ? (
+          <div className="w-full max-w-md rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-6 space-y-4">
+            <div className="flex items-start gap-2.5 text-red-600 dark:text-red-400">
+              <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="space-y-1">
+                <h1 className="font-display text-base font-semibold text-[var(--text-primary)]">
+                  Não foi possível inicializar sua conta
+                </h1>
+                <p className="text-sm text-[var(--text-secondary)]">{authError}</p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] rounded-lg whitespace-nowrap"
+              >
+                <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Sair</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void initializeProfile(currentUser)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] rounded-lg whitespace-nowrap"
+              >
+                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Tentar novamente</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2.5 text-sm font-medium text-[var(--text-secondary)]">
+            <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-primary)]" aria-hidden="true" />
+            <span>Preparando seu espaço privado...</span>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // Gate de aprovação: usuários pendentes ou recusados aguardam liberação do administrador
+  if (!isApproved) {
+    return (
+      <AccessPendingScreen
+        profile={userProfile}
+        theme={theme}
+        onSaveRequestNote={(note) => updateOwnRequestNote(currentUser.uid, note)}
+        onToggleTheme={toggleTheme}
+        onSignOut={() => void handleSignOut()}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen flex bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Navegação lateral e mini calendário */}
       <SidebarNav
+        user={currentUser}
+        isAdmin={isAdmin}
+        pendingAccessCount={pendingAccessCount}
         tasks={tasks}
         appointments={appointments}
         viewMode={viewMode}
@@ -475,7 +794,9 @@ export default function App() {
         onPickCalendarDate={handlePickCalendarDate}
         onToggleTheme={toggleTheme}
         onExportJSON={exportTasksJSON}
-        onResetDemo={resetDemoTasks}
+        onResetDemo={() => void resetDemoTasks().catch(() => {})}
+        onOpenPermissions={() => setIsPermissionsModalOpen(true)}
+        onSignOut={() => void handleSignOut()}
       />
 
       {/* Área principal do workspace */}
@@ -484,7 +805,11 @@ export default function App() {
           viewTitle={viewTitle}
           searchQuery={searchQuery}
           searchPlaceholder={
-            isAgendaMode ? 'Buscar reuniões, pautas ou participantes...' : 'Buscar atividades...'
+            isAdminUsersMode
+              ? 'Buscar usuários por nome ou e-mail...'
+              : isAgendaMode
+              ? 'Buscar reuniões, pautas ou participantes...'
+              : 'Buscar atividades...'
           }
           primaryActionLabel={isAgendaMode ? 'Nova reunião' : 'Nova tarefa'}
           onSearchChange={setSearchQuery}
@@ -502,7 +827,11 @@ export default function App() {
               aria-hidden="true"
             />
             <label htmlFor="mobile-search-input" className="sr-only">
-              {isAgendaMode ? 'Buscar reuniões' : 'Buscar atividades'}
+              {isAdminUsersMode
+                ? 'Buscar usuários'
+                : isAgendaMode
+                ? 'Buscar reuniões'
+                : 'Buscar atividades'}
             </label>
             <input
               id="mobile-search-input"
@@ -510,7 +839,11 @@ export default function App() {
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder={
-                isAgendaMode ? 'Buscar reuniões ou participantes...' : 'Buscar atividades...'
+                isAdminUsersMode
+                  ? 'Buscar usuários por nome ou e-mail...'
+                  : isAgendaMode
+                  ? 'Buscar reuniões ou participantes...'
+                  : 'Buscar atividades...'
               }
               className="w-full h-10 pl-9 pr-9 text-sm rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)]"
             />
@@ -547,8 +880,25 @@ export default function App() {
             </div>
           )}
 
-          {/* Visão dedicada: Controle de Agenda, Reuniões e Calls + Google Meet */}
-          {isAgendaMode ? (
+          {/* Visão dedicada: Gestão Administrativa de Acessos e Permissões */}
+          {isAdminUsersMode ? (
+            <AdminUsersView
+              users={searchFilteredUsers}
+              currentAdminUid={currentUser.uid}
+              isLoading={isLoadingUsers}
+              busyUserId={busyUserId}
+              onApproveUser={(target) => void approveUser(target)}
+              onRequestRejectUser={(target) =>
+                setPendingConfirm({ kind: 'reject_user', target })
+              }
+              onRequestPromoteAdmin={(target) =>
+                setPendingConfirm({ kind: 'promote_admin', target })
+              }
+              onRequestDemoteAdmin={(target) =>
+                setPendingConfirm({ kind: 'demote_admin', target })
+              }
+            />
+          ) : isAgendaMode ? (
             <AgendaView
               appointments={searchFilteredAppointments}
               weekDays={weekDays}
@@ -558,8 +908,8 @@ export default function App() {
               isAuthenticating={isAuthenticating}
               isSyncingCalendar={isSyncingCalendar}
               isBusyAction={isBusyAction}
-              onConnectGoogle={() => void connectGoogle(weekReferenceISO)}
-              onDisconnectGoogle={() => void disconnectGoogle()}
+              onConnectGoogle={() => void connectWorkspace(weekReferenceISO)}
+              onDisconnectGoogle={disconnectWorkspaceToken}
               onSyncCalendar={() => void syncGoogleCalendar(weekReferenceISO)}
               onChangeWeek={handleChangeWeek}
               onJumpToToday={handleJumpToToday}
@@ -637,37 +987,53 @@ export default function App() {
                 <DailyKanbanBoard
                   tasks={visibleTasks}
                   weekDays={weekDays}
-                  onMoveDate={moveTaskDate}
-                  onQuickAdd={(title, status, dueDate) => quickAddTask(title, status, dueDate)}
+                  onMoveDate={(id, newDate) => void moveTaskDate(id, newDate).catch(() => {})}
+                  onQuickAdd={(title, status, dueDate) =>
+                    void quickAddTask(title, status, dueDate).catch(() => {})
+                  }
                   onOpenNewTask={(status, dueDate) => handleOpenNewTask(status, dueDate)}
                   onEditTask={handleOpenEditTask}
-                  onDeleteTask={deleteTask}
-                  onCycleStatus={cycleTaskStatus}
-                  onAddComment={addComment}
-                  onUpdateComment={updateComment}
-                  onDeleteComment={deleteComment}
+                  onDeleteTask={(id) => void deleteTask(id).catch(() => {})}
+                  onCycleStatus={(id) => void cycleTaskStatus(id).catch(() => {})}
+                  onAddComment={(taskId, content) =>
+                    void addComment(taskId, content).catch(() => {})
+                  }
+                  onUpdateComment={(taskId, commentId, content) =>
+                    void updateComment(taskId, commentId, content).catch(() => {})
+                  }
+                  onDeleteComment={(taskId, commentId) =>
+                    void deleteComment(taskId, commentId).catch(() => {})
+                  }
                 />
               ) : viewMode === ViewMode.COMPLETED ? (
                 <CompletedList
                   tasks={visibleTasks}
-                  onReopen={(id) => moveTaskStatus(id, TaskStatus.TODO)}
+                  onReopen={(id) => void moveTaskStatus(id, TaskStatus.TODO).catch(() => {})}
                   onEdit={handleOpenEditTask}
-                  onDelete={deleteTask}
+                  onDelete={(id) => void deleteTask(id).catch(() => {})}
                   onNewTask={() => handleOpenNewTask(TaskStatus.TODO, todayISO)}
                 />
               ) : (
                 <KanbanBoard
                   tasks={visibleTasks}
                   defaultDueDate={activeDefaultDate}
-                  onMoveStatus={moveTaskStatus}
-                  onQuickAdd={(title, status, dueDate) => quickAddTask(title, status, dueDate)}
+                  onMoveStatus={(id, status) => void moveTaskStatus(id, status).catch(() => {})}
+                  onQuickAdd={(title, status, dueDate) =>
+                    void quickAddTask(title, status, dueDate).catch(() => {})
+                  }
                   onOpenNewTask={(status, dueDate) => handleOpenNewTask(status, dueDate)}
                   onEditTask={handleOpenEditTask}
-                  onDeleteTask={deleteTask}
-                  onCycleStatus={cycleTaskStatus}
-                  onAddComment={addComment}
-                  onUpdateComment={updateComment}
-                  onDeleteComment={deleteComment}
+                  onDeleteTask={(id) => void deleteTask(id).catch(() => {})}
+                  onCycleStatus={(id) => void cycleTaskStatus(id).catch(() => {})}
+                  onAddComment={(taskId, content) =>
+                    void addComment(taskId, content).catch(() => {})
+                  }
+                  onUpdateComment={(taskId, commentId, content) =>
+                    void updateComment(taskId, commentId, content).catch(() => {})
+                  }
+                  onDeleteComment={(taskId, commentId) =>
+                    void deleteComment(taskId, commentId).catch(() => {})
+                  }
                 />
               )}
             </>
@@ -683,10 +1049,16 @@ export default function App() {
         initialDueDate={modalInitialDate}
         onClose={() => setIsTaskModalOpen(false)}
         onSubmit={handleTaskModalSubmit}
-        onDelete={deleteTask}
-        onAddComment={addComment}
-        onUpdateComment={updateComment}
-        onDeleteComment={deleteComment}
+        onDelete={(id) => void deleteTask(id).catch(() => {})}
+        onAddComment={(taskId, content) =>
+          void addComment(taskId, content).catch(() => {})
+        }
+        onUpdateComment={(taskId, commentId, content) =>
+          void updateComment(taskId, commentId, content).catch(() => {})
+        }
+        onDeleteComment={(taskId, commentId) =>
+          void deleteComment(taskId, commentId).catch(() => {})
+        }
       />
 
       {/* Modal de agendamento e edição de reuniões/calls */}
@@ -700,7 +1072,7 @@ export default function App() {
         onRequestSave={handleRequestSaveAppointment}
         onRequestDelete={handleRequestDeleteAppointment}
         onGenerateMeetLink={generateInstantMeetLink}
-        onConnectGoogle={() => void connectGoogle(weekReferenceISO)}
+        onConnectGoogle={() => void connectWorkspace(weekReferenceISO)}
       />
 
       {/* Modal para enviar link do Google Meet por e-mail via Gmail */}
@@ -711,10 +1083,26 @@ export default function App() {
         isGoogleConnected={isGoogleConnected}
         onClose={() => setSendMeetTarget(null)}
         onRequestSend={handleRequestSendMeetEmail}
-        onConnectGoogle={() => void connectGoogle(weekReferenceISO)}
+        onConnectGoogle={() => void connectWorkspace(weekReferenceISO)}
       />
 
-      {/* Diálogo obrigatório de confirmação para mutações no Google Workspace */}
+      {/* Modal de conta e permissões do usuário autenticado */}
+      <UserPermissionsModal
+        isOpen={isPermissionsModalOpen}
+        user={currentUser}
+        profile={userProfile}
+        pendingRequestsCount={pendingAccessCount}
+        hasWorkspaceToken={isGoogleConnected}
+        isReconnectingWorkspace={isAuthenticating}
+        onClose={() => setIsPermissionsModalOpen(false)}
+        onOpenAdminPanel={
+          isAdmin ? () => setViewMode(ViewMode.ADMIN_USERS) : undefined
+        }
+        onReconnectWorkspace={() => void connectWorkspace(weekReferenceISO)}
+        onSignOut={() => void handleSignOut()}
+      />
+
+      {/* Diálogo obrigatório de confirmação para mutações no Google Workspace e ações administrativas */}
       <ConfirmActionModal
         isOpen={Boolean(confirmModalConfig)}
         title={confirmModalConfig?.title ?? ''}
@@ -722,7 +1110,7 @@ export default function App() {
         details={confirmModalConfig?.details}
         confirmLabel={confirmModalConfig?.confirmLabel ?? 'Confirmar'}
         tone={confirmModalConfig?.tone ?? 'primary'}
-        isLoading={isBusyAction}
+        isLoading={isBusyAction || Boolean(busyUserId)}
         onCancel={() => setPendingConfirm(null)}
         onConfirm={() => void handleExecuteConfirmedAction()}
       />
@@ -730,7 +1118,7 @@ export default function App() {
       {/* Aviso discreto com opção de desfazer */}
       <ToastBanner
         toast={activeToast}
-        onUndo={undoDelete}
+        onUndo={() => void undoDelete().catch(() => {})}
         onDismiss={handleDismissActiveToast}
       />
     </div>

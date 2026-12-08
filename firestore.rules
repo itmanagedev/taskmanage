@@ -1,0 +1,452 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Rede de segurança global: nega tudo por padrão
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helpers Globais (Autenticação Verificada, RBAC Admin, Propriedade e Validação de ID) ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrapAdmin() {
+      return isVerifiedUser()
+        && request.auth.token.email == 'noc.itmanage@gmail.com';
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        isBootstrapAdmin() ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Master Gate: exige perfil aprovado (ou admin bootstrapped) para acesso às subcoleções privadas
+    function isApprovedUser(userId) {
+      return isBootstrapAdmin() || (
+        exists(/databases/$(database)/documents/users/$(userId)) &&
+        'accessStatus' in get(/databases/$(database)/documents/users/$(userId)).data &&
+        get(/databases/$(database)/documents/users/$(userId)).data.accessStatus == 'approved'
+      );
+    }
+
+    // --- Blueprint de Validação: Registro Confiável de Admin (/admins/{adminUid}) ---
+    function isValidAdminGrant(data, adminUid) {
+      return data.keys().hasAll(['uid', 'grantedBy', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'grantedBy', 'createdAt'])
+        && isValidId(data.uid)
+        && data.uid == adminUid
+        && isValidId(data.grantedBy)
+        && data.grantedBy == request.auth.uid
+        && data.createdAt is timestamp;
+    }
+
+    // --- Blueprint de Validação: Perfil de Usuário (/users/{userId}) ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'role',
+          'accessStatus',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'role',
+          'accessStatus',
+          'requestNote',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 160
+        && data.photoURL is string
+        && data.photoURL.size() <= 500
+        && data.role is string
+        && data.role in ['member', 'admin']
+        && data.accessStatus is string
+        && data.accessStatus in ['pending', 'approved', 'rejected']
+        && (!('requestNote' in data) || (data.requestNote is string && data.requestNote.size() <= 300))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Blueprint de Validação: Tarefa Kanban (/users/{userId}/tasks/{taskId}) ---
+    function isValidCommentItem(item) {
+      return item is map
+        && item.keys().hasAll(['id', 'author', 'content', 'createdAt'])
+        && item.keys().hasOnly(['id', 'author', 'content', 'createdAt', 'updatedAt'])
+        && isValidId(item.id)
+        && item.author is string
+        && item.author.size() >= 1
+        && item.author.size() <= 120
+        && item.content is string
+        && item.content.size() >= 1
+        && item.content.size() <= 1000
+        && item.createdAt is string
+        && item.createdAt.size() <= 40
+        && (!('updatedAt' in item) || (item.updatedAt is string && item.updatedAt.size() <= 40));
+    }
+
+    function isValidTask(data, userId, taskId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'title',
+          'description',
+          'status',
+          'dueDate',
+          'priority',
+          'comments',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'title',
+          'description',
+          'status',
+          'dueDate',
+          'priority',
+          'comments',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == taskId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 200
+        && data.description is string
+        && data.description.size() <= 2000
+        && data.status is string
+        && data.status in ['todo', 'in_progress', 'done']
+        && data.dueDate is string
+        && data.dueDate.size() == 10
+        && data.dueDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.priority is string
+        && data.priority in ['low', 'medium', 'high']
+        && data.comments is list
+        && data.comments.size() <= 50
+        && (data.comments.size() == 0 || isValidCommentItem(data.comments[0]))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Blueprint de Validação: Compromisso (/users/{userId}/appointments/{appointmentId}) ---
+    function isValidAppointment(data, userId, appointmentId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'title',
+          'description',
+          'date',
+          'startTime',
+          'endTime',
+          'attendees',
+          'meetLink',
+          'source',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'title',
+          'description',
+          'date',
+          'startTime',
+          'endTime',
+          'attendees',
+          'meetLink',
+          'source',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == appointmentId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 200
+        && data.description is string
+        && data.description.size() <= 2000
+        && data.date is string
+        && data.date.size() == 10
+        && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.startTime is string
+        && data.startTime.size() == 5
+        && data.startTime.matches('^\\d{2}:\\d{2}$')
+        && data.endTime is string
+        && data.endTime.size() == 5
+        && data.endTime.matches('^\\d{2}:\\d{2}$')
+        && data.attendees is list
+        && data.attendees.size() <= 20
+        && (data.attendees.size() == 0 || (data.attendees[0] is string && data.attendees[0].size() <= 160))
+        && data.meetLink is string
+        && data.meetLink.size() <= 500
+        && data.source is string
+        && data.source == 'local'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Coleção Confiável de Administradores (/admins/{adminUid}) ---
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if false;
+
+      allow create: if isValidId(adminUid)
+        && isValidAdminGrant(incoming(), adminUid)
+        && incoming().createdAt == request.time
+        && isAdmin()
+        && existsAfter(/databases/$(database)/documents/users/$(adminUid))
+        && getAfter(/databases/$(database)/documents/users/$(adminUid)).data.role == 'admin'
+        && getAfter(/databases/$(database)/documents/users/$(adminUid)).data.accessStatus == 'approved';
+
+      allow update: if false;
+
+      allow delete: if isValidId(adminUid)
+        && isAdmin()
+        && adminUid != request.auth.uid
+        && exists(/databases/$(database)/documents/users/$(adminUid))
+        && get(/databases/$(database)/documents/users/$(adminUid)).data.email != 'noc.itmanage@gmail.com'
+        && getAfter(/databases/$(database)/documents/users/$(adminUid)).data.role == 'member';
+    }
+
+    // --- Coleção de Usuários (PII restrita ao titular e administradores) ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() && resource.data.role in ['member', 'admin'];
+
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isBootstrapAdmin() && incoming().role == 'admin' && incoming().accessStatus == 'approved') ||
+          (!isBootstrapAdmin() && incoming().role == 'member' && incoming().accessStatus == 'pending')
+        );
+
+      allow update: if isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Ação 1: Titular sincroniza nome/foto/e-mail ou observação da solicitação (sem alterar role/status)
+          (
+            isOwner(userId)
+            && 'accessStatus' in existing()
+            && incoming().role == existing().role
+            && incoming().accessStatus == existing().accessStatus
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName',
+              'email',
+              'photoURL',
+              'requestNote',
+              'updatedAt'
+            ])
+          ) ||
+          // Ação 2: Migração de perfil legado criado antes da introdução de accessStatus
+          (
+            isOwner(userId)
+            && !('accessStatus' in existing())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName',
+              'email',
+              'photoURL',
+              'role',
+              'accessStatus',
+              'requestNote',
+              'updatedAt'
+            ])
+            && (
+              (isBootstrapAdmin() && incoming().role == 'admin' && incoming().accessStatus == 'approved') ||
+              (!isBootstrapAdmin() && incoming().role == 'member' && incoming().accessStatus == 'pending')
+            )
+          ) ||
+          // Ação 3: Admin bootstrapped garante próprio papel admin e status aprovado
+          (
+            isOwner(userId)
+            && isBootstrapAdmin()
+            && incoming().role == 'admin'
+            && incoming().accessStatus == 'approved'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName',
+              'email',
+              'photoURL',
+              'role',
+              'accessStatus',
+              'requestNote',
+              'updatedAt'
+            ])
+          ) ||
+          // Ação 4: Administrador gerencia aprovação de acesso e permissão de admin de outros usuários
+          (
+            isAdmin()
+            && existing().email != 'noc.itmanage@gmail.com'
+            && userId != request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'accessStatus',
+              'role',
+              'updatedAt'
+            ])
+            && (
+              // Promover ou manter como admin exige acesso aprovado + registro atômico em /admins/{userId}
+              (
+                incoming().role == 'admin'
+                && incoming().accessStatus == 'approved'
+                && existsAfter(/databases/$(database)/documents/admins/$(userId))
+              ) ||
+              // Membro (aprovado, pendente ou recusado) exige ausência atômica em /admins/{userId}
+              (
+                incoming().role == 'member'
+                && !existsAfter(/databases/$(database)/documents/admins/$(userId))
+              )
+            )
+          )
+        );
+
+      allow delete: if false;
+
+      // --- Subcoleção de Tarefas Kanban (isolamento total por UID + Master Gate de aprovação) ---
+      match /tasks/{taskId} {
+        allow get: if isValidId(userId)
+          && isValidId(taskId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid
+          && isApprovedUser(userId);
+
+        allow list: if isOwner(userId)
+          && resource.data.ownerId == request.auth.uid
+          && isApprovedUser(userId);
+
+        allow create: if isValidId(userId)
+          && isValidId(taskId)
+          && isOwner(userId)
+          && isValidTask(incoming(), userId, taskId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isApprovedUser(userId);
+
+        allow update: if isValidId(userId)
+          && isValidId(taskId)
+          && isOwner(userId)
+          && isValidTask(incoming(), userId, taskId)
+          && existing().ownerId == request.auth.uid
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isApprovedUser(userId)
+          && (
+            // Ação 1: Alterar status no Kanban
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+            // Ação 2: Reagendar data no quadro por dias
+            incoming().diff(existing()).affectedKeys().hasOnly(['dueDate', 'updatedAt']) ||
+            // Ação 3: Atualizar comentários de ações
+            incoming().diff(existing()).affectedKeys().hasOnly(['comments', 'updatedAt']) ||
+            // Ação 4: Editar detalhes completos da tarefa
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'status', 'dueDate', 'priority', 'updatedAt'])
+          );
+
+        allow delete: if isValidId(userId)
+          && isValidId(taskId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid
+          && isApprovedUser(userId);
+      }
+
+      // --- Subcoleção de Compromissos/Reuniões (isolamento total por UID + Master Gate de aprovação) ---
+      match /appointments/{appointmentId} {
+        allow get: if isValidId(userId)
+          && isValidId(appointmentId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid
+          && isApprovedUser(userId);
+
+        allow list: if isOwner(userId)
+          && resource.data.ownerId == request.auth.uid
+          && isApprovedUser(userId);
+
+        allow create: if isValidId(userId)
+          && isValidId(appointmentId)
+          && isOwner(userId)
+          && isValidAppointment(incoming(), userId, appointmentId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isApprovedUser(userId);
+
+        allow update: if isValidId(userId)
+          && isValidId(appointmentId)
+          && isOwner(userId)
+          && isValidAppointment(incoming(), userId, appointmentId)
+          && existing().ownerId == request.auth.uid
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isApprovedUser(userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'description',
+            'date',
+            'startTime',
+            'endTime',
+            'attendees',
+            'meetLink',
+            'updatedAt'
+          ]);
+
+        allow delete: if isValidId(userId)
+          && isValidId(appointmentId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid
+          && isApprovedUser(userId);
+      }
+    }
+  }
+}

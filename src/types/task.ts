@@ -20,6 +20,7 @@ export enum ViewMode {
   TODAY = 'today',
   AGENDA = 'agenda',
   COMPLETED = 'completed',
+  ADMIN_USERS = 'admin_users',
 }
 
 export interface TaskComment {

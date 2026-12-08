@@ -1,9 +1,35 @@
 import { useCallback, useEffect, useState } from 'react';
+import { User } from 'firebase/auth';
+import {
+  Timestamp,
+  collection,
+  deleteDoc,
+  doc,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
 import { createSeedTasks } from '@/src/data/seed-tasks';
-import { Task, TaskComment, TaskFormValues, TaskPriority, TaskStatus } from '@/src/types/task';
+import { OperationType, db, handleFirestoreError } from '@/src/services/firebase';
+import {
+  Task,
+  TaskComment,
+  TaskFormValues,
+  TaskPriority,
+  TaskStatus,
+} from '@/src/types/task';
 import { getTodayISO } from '@/src/utils/date-utils';
 
-const STORAGE_KEY = 'diakanban:tasks:v1';
+const MAX_TITLE_LEN = 200;
+const MAX_DESC_LEN = 2000;
+const MAX_COMMENTS = 50;
+const MAX_COMMENT_LEN = 1000;
+const MAX_AUTHOR_LEN = 120;
 
 export interface ToastFeedback {
   id: string;
@@ -18,73 +44,90 @@ export interface UseTasksReturn {
   toast: ToastFeedback | null;
   dismissToast: () => void;
   clearError: () => void;
-  addTask: (values: TaskFormValues) => Task;
-  quickAddTask: (title: string, status: TaskStatus, dueDate?: string) => Task | null;
-  updateTask: (id: string, values: Partial<TaskFormValues>) => void;
-  moveTaskStatus: (id: string, newStatus: TaskStatus) => void;
-  moveTaskDate: (id: string, newDate: string) => void;
-  cycleTaskStatus: (id: string) => void;
-  addComment: (taskId: string, content: string, author?: string) => void;
-  updateComment: (taskId: string, commentId: string, content: string) => void;
-  deleteComment: (taskId: string, commentId: string) => void;
-  deleteTask: (id: string) => void;
-  undoDelete: () => void;
-  resetDemoTasks: () => void;
+  addTask: (values: TaskFormValues) => Promise<void>;
+  quickAddTask: (title: string, status: TaskStatus, dueDate?: string) => Promise<void>;
+  updateTask: (id: string, values: Partial<TaskFormValues>) => Promise<void>;
+  moveTaskStatus: (id: string, newStatus: TaskStatus) => Promise<void>;
+  moveTaskDate: (id: string, newDate: string) => Promise<void>;
+  cycleTaskStatus: (id: string) => Promise<void>;
+  addComment: (taskId: string, content: string, author?: string) => Promise<void>;
+  updateComment: (taskId: string, commentId: string, content: string) => Promise<void>;
+  deleteComment: (taskId: string, commentId: string) => Promise<void>;
+  deleteTask: (id: string) => Promise<void>;
+  undoDelete: () => Promise<void>;
+  resetDemoTasks: () => Promise<void>;
   exportTasksJSON: () => void;
 }
 
-/** Valida se o dado lido do armazenamento local possui a estrutura de uma tarefa */
-function isValidTask(item: unknown): item is Task {
-  if (!item || typeof item !== 'object') return false;
-  const candidate = item as Record<string, unknown>;
-  return (
-    typeof candidate.id === 'string' &&
-    typeof candidate.title === 'string' &&
-    typeof candidate.dueDate === 'string' &&
-    (candidate.status === TaskStatus.TODO ||
-      candidate.status === TaskStatus.IN_PROGRESS ||
-      candidate.status === TaskStatus.DONE)
-  );
+/** Gera identificador compatível com o padrão ^[a-zA-Z0-9_-]+$ exigido pelas regras */
+function generateSafeId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`.slice(0, 128);
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`.slice(0, 128);
 }
 
-/** Normaliza comentários salvos garantindo compatibilidade com tarefas antigas */
-function normalizeComments(raw: unknown): TaskComment[] {
-  if (!Array.isArray(raw)) return [];
-  return raw.filter((item): item is TaskComment => {
-    if (!item || typeof item !== 'object') return false;
-    const c = item as Record<string, unknown>;
-    return (
-      typeof c.id === 'string' &&
-      typeof c.author === 'string' &&
-      typeof c.content === 'string' &&
-      typeof c.createdAt === 'string'
-    );
+/** Converte Timestamp do Firestore ou string ISO em ISO string segura */
+function timestampToISO(value: unknown): string {
+  if (value instanceof Timestamp) {
+    return value.toDate().toISOString();
+  }
+  if (
+    value &&
+    typeof value === 'object' &&
+    'toDate' in value &&
+    typeof (value as { toDate: unknown }).toDate === 'function'
+  ) {
+    return (value as { toDate: () => Date }).toDate().toISOString();
+  }
+  if (typeof value === 'string') return value;
+  return new Date().toISOString();
+}
+
+/** Saneia array de comentários garantindo aderência exata ao blueprint e firestore.rules */
+function sanitizeComments(comments: TaskComment[]): TaskComment[] {
+  return comments.slice(0, MAX_COMMENTS).map((c) => {
+    const clean: TaskComment = {
+      id: (c.id || generateSafeId('comment')).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128),
+      author: (c.author.trim() || 'Você').slice(0, MAX_AUTHOR_LEN),
+      content: c.content.trim().slice(0, MAX_COMMENT_LEN),
+      createdAt: (c.createdAt || new Date().toISOString()).slice(0, 40),
+    };
+    if (c.updatedAt) {
+      clean.updatedAt = c.updatedAt.slice(0, 40);
+    }
+    return clean;
   });
 }
 
-/** Gera identificador único seguro para tarefas ou comentários */
-function generateId(prefix: string): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `${prefix}-${crypto.randomUUID()}`;
-  }
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+/** Valida data YYYY-MM-DD garantindo conformidade com o padrão do blueprint */
+function sanitizeDateISO(dateStr?: string): string {
+  if (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr;
+  return getTodayISO();
 }
 
 /**
- * Hook responsável pelo estado e persistência local das tarefas do Kanban.
+ * Hook de gerenciamento de tarefas Kanban isolado por usuário no Firebase Firestore
+ * (`/users/{uid}/tasks`). Cada usuário autenticado só lê e grava suas próprias tarefas.
  */
-export function useTasks(): UseTasksReturn {
+export function useTasks(user: User | null, profileReady: boolean): UseTasksReturn {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastFeedback | null>(null);
+
+  const uid = user?.uid ?? null;
+  const defaultAuthor = (
+    user?.displayName?.trim() ||
+    user?.email?.split('@')[0] ||
+    'Você'
+  ).slice(0, MAX_AUTHOR_LEN);
 
   const showToast = useCallback((message: string, undoTask?: Task) => {
     const toastId = `toast-${Date.now()}`;
     setToast({ id: toastId, message, undoTask });
   }, []);
 
-  // Limpa o toast automaticamente após 4,5 segundos
   useEffect(() => {
     if (!toast) return;
     const timer = window.setTimeout(() => {
@@ -93,90 +136,130 @@ export function useTasks(): UseTasksReturn {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  // Carregamento inicial a partir do localStorage
+  // Assina em tempo real exclusivamente a subcoleção `/users/{uid}/tasks` do usuário autenticado
   useEffect(() => {
-    let active = true;
-    const loadTimer = window.setTimeout(() => {
-      if (!active) return;
-      try {
-        const raw = window.localStorage.getItem(STORAGE_KEY);
-        if (!raw) {
-          const seeded = createSeedTasks();
-          setTasks(seeded);
-          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seeded));
-        } else {
-          const parsed: unknown = JSON.parse(raw);
-          if (Array.isArray(parsed)) {
-            const valid = parsed.filter(isValidTask).map((task) => ({
-              ...task,
-              comments: normalizeComments((task as Partial<Task>).comments),
-            }));
-            setTasks(valid);
-          } else {
-            throw new Error('Formato de dados inválido no armazenamento local.');
-          }
-        }
-        setError(null);
-      } catch (err) {
-        console.error('Erro ao carregar tarefas:', err);
-        setError('Não foi possível recuperar os dados salvos. Carregamos as atividades iniciais.');
-        setTasks(createSeedTasks());
-      } finally {
-        if (active) setIsLoading(false);
-      }
-    }, 120);
-
-    return () => {
-      active = false;
-      window.clearTimeout(loadTimer);
-    };
-  }, []);
-
-  // Persiste automaticamente qualquer alteração após o carregamento inicial
-  const persistTasks = useCallback((nextTasks: Task[]) => {
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextTasks));
-      setError(null);
-    } catch (err) {
-      console.error('Erro ao salvar tarefas:', err);
-      setError('Não foi possível salvar no navegador. Verifique o espaço disponível.');
+    if (!uid || !profileReady) {
+      setTasks([]);
+      setIsLoading(false);
+      return;
     }
-  }, []);
+
+    setIsLoading(true);
+    setError(null);
+    const collectionPath = `users/${uid}/tasks`;
+    const tasksQuery = query(
+      collection(db, 'users', uid, 'tasks'),
+      where('ownerId', '==', uid),
+      limit(100)
+    );
+
+    const unsubscribe = onSnapshot(
+      tasksQuery,
+      (snapshot) => {
+        const loaded: Task[] = snapshot.docs.map((docSnap) => {
+          const data = docSnap.data();
+          const rawComments = Array.isArray(data.comments) ? data.comments : [];
+          const comments: TaskComment[] = rawComments
+            .filter((item): item is TaskComment => {
+              return Boolean(
+                item &&
+                  typeof item === 'object' &&
+                  typeof item.id === 'string' &&
+                  typeof item.content === 'string'
+              );
+            })
+            .map((c) => {
+              const mapped: TaskComment = {
+                id: c.id,
+                author: typeof c.author === 'string' ? c.author : 'Você',
+                content: c.content,
+                createdAt:
+                  typeof c.createdAt === 'string' ? c.createdAt : new Date().toISOString(),
+              };
+              if (typeof c.updatedAt === 'string') {
+                mapped.updatedAt = c.updatedAt;
+              }
+              return mapped;
+            });
+
+          return {
+            id: typeof data.id === 'string' ? data.id : docSnap.id,
+            title: typeof data.title === 'string' ? data.title : 'Sem título',
+            description: typeof data.description === 'string' ? data.description : '',
+            status:
+              data.status === TaskStatus.IN_PROGRESS || data.status === TaskStatus.DONE
+                ? data.status
+                : TaskStatus.TODO,
+            dueDate: sanitizeDateISO(typeof data.dueDate === 'string' ? data.dueDate : undefined),
+            priority:
+              data.priority === TaskPriority.HIGH || data.priority === TaskPriority.LOW
+                ? data.priority
+                : TaskPriority.MEDIUM,
+            comments,
+            createdAt: timestampToISO(data.createdAt),
+            updatedAt: timestampToISO(data.updatedAt),
+          };
+        });
+
+        loaded.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        setTasks(loaded);
+        setIsLoading(false);
+        setError(null);
+      },
+      (err) => {
+        setIsLoading(false);
+        setError('Não foi possível sincronizar suas tarefas com a nuvem.');
+        try {
+          handleFirestoreError(err, OperationType.LIST, collectionPath);
+        } catch {
+          // Já logado de forma estruturada por handleFirestoreError
+        }
+      }
+    );
+
+    return unsubscribe;
+  }, [uid, profileReady]);
 
   const addTask = useCallback(
-    (values: TaskFormValues): Task => {
-      const now = new Date().toISOString();
-      const newTask: Task = {
-        id: generateId('task'),
-        title: values.title.trim(),
-        description: values.description.trim(),
-        status: values.status,
-        dueDate: values.dueDate || getTodayISO(),
-        priority: values.priority || TaskPriority.MEDIUM,
-        comments: [],
-        createdAt: now,
-        updatedAt: now,
-      };
-      setTasks((prev) => {
-        const next = [newTask, ...prev];
-        persistTasks(next);
-        return next;
-      });
-      showToast('Tarefa criada com sucesso.');
-      return newTask;
+    async (values: TaskFormValues): Promise<void> => {
+      if (!uid) return;
+      const cleanTitle = values.title.trim().slice(0, MAX_TITLE_LEN);
+      if (!cleanTitle) return;
+
+      const taskId = generateSafeId('task');
+      const path = `users/${uid}/tasks/${taskId}`;
+
+      try {
+        await setDoc(doc(db, 'users', uid, 'tasks', taskId), {
+          id: taskId,
+          ownerId: uid,
+          title: cleanTitle,
+          description: values.description.trim().slice(0, MAX_DESC_LEN),
+          status: values.status,
+          dueDate: sanitizeDateISO(values.dueDate),
+          priority: values.priority || TaskPriority.MEDIUM,
+          comments: [],
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        showToast('Tarefa salva na sua conta.');
+      } catch (err) {
+        setError('Não foi possível criar a tarefa.');
+        handleFirestoreError(err, OperationType.CREATE, path);
+      }
     },
-    [persistTasks, showToast]
+    [uid, showToast]
   );
 
   const quickAddTask = useCallback(
-    (title: string, status: TaskStatus, dueDate?: string): Task | null => {
+    async (title: string, status: TaskStatus, dueDate?: string): Promise<void> => {
       const cleanTitle = title.trim();
-      if (!cleanTitle) return null;
-      return addTask({
+      if (!cleanTitle) return;
+      await addTask({
         title: cleanTitle,
         description: '',
         status,
-        dueDate: dueDate || getTodayISO(),
+        dueDate: sanitizeDateISO(dueDate),
         priority: TaskPriority.MEDIUM,
       });
     },
@@ -184,189 +267,262 @@ export function useTasks(): UseTasksReturn {
   );
 
   const updateTask = useCallback(
-    (id: string, values: Partial<TaskFormValues>) => {
-      const now = new Date().toISOString();
-      setTasks((prev) => {
-        const next = prev.map((task) =>
-          task.id === id
-            ? {
-                ...task,
-                ...values,
-                title: values.title !== undefined ? values.title.trim() : task.title,
-                description:
-                  values.description !== undefined ? values.description.trim() : task.description,
-                updatedAt: now,
-              }
-            : task
-        );
-        persistTasks(next);
-        return next;
-      });
-      showToast('Tarefa atualizada.');
+    async (id: string, values: Partial<TaskFormValues>): Promise<void> => {
+      if (!uid) return;
+      const existing = tasks.find((t) => t.id === id);
+      if (!existing) return;
+
+      const path = `users/${uid}/tasks/${id}`;
+      try {
+        await updateDoc(doc(db, 'users', uid, 'tasks', id), {
+          title: (values.title !== undefined ? values.title.trim() : existing.title).slice(
+            0,
+            MAX_TITLE_LEN
+          ),
+          description: (
+            values.description !== undefined ? values.description.trim() : existing.description
+          ).slice(0, MAX_DESC_LEN),
+          status: values.status ?? existing.status,
+          dueDate: sanitizeDateISO(values.dueDate ?? existing.dueDate),
+          priority: values.priority ?? existing.priority,
+          updatedAt: serverTimestamp(),
+        });
+        showToast('Tarefa atualizada.');
+      } catch (err) {
+        setError('Não foi possível atualizar a tarefa.');
+        handleFirestoreError(err, OperationType.UPDATE, path);
+      }
     },
-    [persistTasks, showToast]
+    [uid, tasks, showToast]
   );
 
   const moveTaskStatus = useCallback(
-    (id: string, newStatus: TaskStatus) => {
-      const now = new Date().toISOString();
-      setTasks((prev) => {
-        const target = prev.find((t) => t.id === id);
-        if (!target || target.status === newStatus) return prev;
-        const next = prev.map((task) =>
-          task.id === id ? { ...task, status: newStatus, updatedAt: now } : task
-        );
-        persistTasks(next);
-        return next;
-      });
+    async (id: string, newStatus: TaskStatus): Promise<void> => {
+      if (!uid) return;
+      const existing = tasks.find((t) => t.id === id);
+      if (!existing || existing.status === newStatus) return;
+
+      const path = `users/${uid}/tasks/${id}`;
+      try {
+        await updateDoc(doc(db, 'users', uid, 'tasks', id), {
+          status: newStatus,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        setError('Não foi possível atualizar o status da tarefa.');
+        handleFirestoreError(err, OperationType.UPDATE, path);
+      }
     },
-    [persistTasks]
+    [uid, tasks]
   );
 
   const moveTaskDate = useCallback(
-    (id: string, newDate: string) => {
-      const now = new Date().toISOString();
-      setTasks((prev) => {
-        const target = prev.find((t) => t.id === id);
-        if (!target || target.dueDate === newDate) return prev;
-        const next = prev.map((task) =>
-          task.id === id ? { ...task, dueDate: newDate, updatedAt: now } : task
-        );
-        persistTasks(next);
-        return next;
-      });
-      showToast('Data da tarefa reagendada.');
+    async (id: string, newDate: string): Promise<void> => {
+      if (!uid) return;
+      const cleanDate = sanitizeDateISO(newDate);
+      const existing = tasks.find((t) => t.id === id);
+      if (!existing || existing.dueDate === cleanDate) return;
+
+      const path = `users/${uid}/tasks/${id}`;
+      try {
+        await updateDoc(doc(db, 'users', uid, 'tasks', id), {
+          dueDate: cleanDate,
+          updatedAt: serverTimestamp(),
+        });
+        showToast('Data da tarefa reagendada.');
+      } catch (err) {
+        setError('Não foi possível reagendar a tarefa.');
+        handleFirestoreError(err, OperationType.UPDATE, path);
+      }
     },
-    [persistTasks, showToast]
+    [uid, tasks, showToast]
   );
 
   const cycleTaskStatus = useCallback(
-    (id: string) => {
-      const now = new Date().toISOString();
-      setTasks((prev) => {
-        const next = prev.map((task) => {
-          if (task.id !== id) return task;
-          let nextStatus = TaskStatus.IN_PROGRESS;
-          if (task.status === TaskStatus.TODO) nextStatus = TaskStatus.IN_PROGRESS;
-          else if (task.status === TaskStatus.IN_PROGRESS) nextStatus = TaskStatus.DONE;
-          else nextStatus = TaskStatus.TODO;
-          return { ...task, status: nextStatus, updatedAt: now };
-        });
-        persistTasks(next);
-        return next;
-      });
+    async (id: string): Promise<void> => {
+      const existing = tasks.find((t) => t.id === id);
+      if (!existing) return;
+      let nextStatus = TaskStatus.IN_PROGRESS;
+      if (existing.status === TaskStatus.TODO) nextStatus = TaskStatus.IN_PROGRESS;
+      else if (existing.status === TaskStatus.IN_PROGRESS) nextStatus = TaskStatus.DONE;
+      else nextStatus = TaskStatus.TODO;
+      await moveTaskStatus(id, nextStatus);
     },
-    [persistTasks]
+    [tasks, moveTaskStatus]
   );
 
   const addComment = useCallback(
-    (taskId: string, content: string, author = 'Você') => {
-      const cleanContent = content.trim();
+    async (taskId: string, content: string, author?: string): Promise<void> => {
+      if (!uid) return;
+      const cleanContent = content.trim().slice(0, MAX_COMMENT_LEN);
       if (!cleanContent) return;
-      const now = new Date().toISOString();
+
+      const existing = tasks.find((t) => t.id === taskId);
+      if (!existing) return;
+
+      if (existing.comments.length >= MAX_COMMENTS) {
+        setError(`Limite máximo de ${MAX_COMMENTS} comentários por tarefa atingido.`);
+        return;
+      }
+
       const newComment: TaskComment = {
-        id: generateId('comment'),
-        author: author.trim() || 'Você',
+        id: generateSafeId('comment'),
+        author: (author?.trim() || defaultAuthor).slice(0, MAX_AUTHOR_LEN),
         content: cleanContent,
-        createdAt: now,
+        createdAt: new Date().toISOString(),
       };
-      setTasks((prev) => {
-        const next = prev.map((task) =>
-          task.id === taskId
-            ? {
-                ...task,
-                comments: [...task.comments, newComment],
-                updatedAt: now,
-              }
-            : task
-        );
-        persistTasks(next);
-        return next;
-      });
+
+      const path = `users/${uid}/tasks/${taskId}`;
+      try {
+        await updateDoc(doc(db, 'users', uid, 'tasks', taskId), {
+          comments: sanitizeComments([...existing.comments, newComment]),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        setError('Não foi possível salvar o comentário.');
+        handleFirestoreError(err, OperationType.UPDATE, path);
+      }
     },
-    [persistTasks]
+    [uid, tasks, defaultAuthor]
   );
 
   const updateComment = useCallback(
-    (taskId: string, commentId: string, content: string) => {
-      const cleanContent = content.trim();
+    async (taskId: string, commentId: string, content: string): Promise<void> => {
+      if (!uid) return;
+      const cleanContent = content.trim().slice(0, MAX_COMMENT_LEN);
       if (!cleanContent) return;
-      const now = new Date().toISOString();
-      setTasks((prev) => {
-        const next = prev.map((task) =>
-          task.id === taskId
-            ? {
-                ...task,
-                comments: task.comments.map((comment) =>
-                  comment.id === commentId
-                    ? { ...comment, content: cleanContent, updatedAt: now }
-                    : comment
-                ),
-                updatedAt: now,
-              }
-            : task
-        );
-        persistTasks(next);
-        return next;
-      });
-      showToast('Comentário atualizado.');
+
+      const existing = tasks.find((t) => t.id === taskId);
+      if (!existing) return;
+
+      const nowISO = new Date().toISOString();
+      const nextComments = sanitizeComments(
+        existing.comments.map((comment) =>
+          comment.id === commentId
+            ? { ...comment, content: cleanContent, updatedAt: nowISO }
+            : comment
+        )
+      );
+
+      const path = `users/${uid}/tasks/${taskId}`;
+      try {
+        await updateDoc(doc(db, 'users', uid, 'tasks', taskId), {
+          comments: nextComments,
+          updatedAt: serverTimestamp(),
+        });
+        showToast('Comentário atualizado.');
+      } catch (err) {
+        setError('Não foi possível editar o comentário.');
+        handleFirestoreError(err, OperationType.UPDATE, path);
+      }
     },
-    [persistTasks, showToast]
+    [uid, tasks, showToast]
   );
 
   const deleteComment = useCallback(
-    (taskId: string, commentId: string) => {
-      const now = new Date().toISOString();
-      setTasks((prev) => {
-        const next = prev.map((task) =>
-          task.id === taskId
-            ? {
-                ...task,
-                comments: task.comments.filter((c) => c.id !== commentId),
-                updatedAt: now,
-              }
-            : task
-        );
-        persistTasks(next);
-        return next;
-      });
-      showToast('Comentário removido.');
+    async (taskId: string, commentId: string): Promise<void> => {
+      if (!uid) return;
+      const existing = tasks.find((t) => t.id === taskId);
+      if (!existing) return;
+
+      const nextComments = sanitizeComments(
+        existing.comments.filter((comment) => comment.id !== commentId)
+      );
+
+      const path = `users/${uid}/tasks/${taskId}`;
+      try {
+        await updateDoc(doc(db, 'users', uid, 'tasks', taskId), {
+          comments: nextComments,
+          updatedAt: serverTimestamp(),
+        });
+        showToast('Comentário removido.');
+      } catch (err) {
+        setError('Não foi possível remover o comentário.');
+        handleFirestoreError(err, OperationType.UPDATE, path);
+      }
     },
-    [persistTasks, showToast]
+    [uid, tasks, showToast]
   );
 
   const deleteTask = useCallback(
-    (id: string) => {
-      setTasks((prev) => {
-        const target = prev.find((t) => t.id === id);
-        if (!target) return prev;
-        const next = prev.filter((t) => t.id !== id);
-        persistTasks(next);
-        showToast('Tarefa removida.', target);
-        return next;
-      });
+    async (id: string): Promise<void> => {
+      if (!uid) return;
+      const existing = tasks.find((t) => t.id === id);
+      if (!existing) return;
+
+      const path = `users/${uid}/tasks/${id}`;
+      try {
+        await deleteDoc(doc(db, 'users', uid, 'tasks', id));
+        showToast('Tarefa removida.', existing);
+      } catch (err) {
+        setError('Não foi possível excluir a tarefa.');
+        handleFirestoreError(err, OperationType.DELETE, path);
+      }
     },
-    [persistTasks, showToast]
+    [uid, tasks, showToast]
   );
 
-  const undoDelete = useCallback(() => {
-    if (!toast?.undoTask) return;
+  const undoDelete = useCallback(async (): Promise<void> => {
+    if (!uid || !toast?.undoTask) return;
     const restored = toast.undoTask;
-    setTasks((prev) => {
-      if (prev.some((t) => t.id === restored.id)) return prev;
-      const next = [restored, ...prev];
-      persistTasks(next);
-      return next;
-    });
-    setToast(null);
-  }, [persistTasks, toast]);
+    const safeId = restored.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || generateSafeId('task');
+    const path = `users/${uid}/tasks/${safeId}`;
+    try {
+      await setDoc(doc(db, 'users', uid, 'tasks', safeId), {
+        id: safeId,
+        ownerId: uid,
+        title: restored.title.slice(0, MAX_TITLE_LEN),
+        description: restored.description.slice(0, MAX_DESC_LEN),
+        status: restored.status,
+        dueDate: sanitizeDateISO(restored.dueDate),
+        priority: restored.priority,
+        comments: sanitizeComments(restored.comments),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setToast(null);
+    } catch (err) {
+      setError('Não foi possível restaurar a tarefa.');
+      handleFirestoreError(err, OperationType.CREATE, path);
+    }
+  }, [uid, toast]);
 
-  const resetDemoTasks = useCallback(() => {
-    const seeded = createSeedTasks();
-    setTasks(seeded);
-    persistTasks(seeded);
-    showToast('Atividades de exemplo restauradas.');
-  }, [persistTasks, showToast]);
+  /** Ação explícita do usuário para adicionar exemplos práticos na conta atual */
+  const resetDemoTasks = useCallback(async (): Promise<void> => {
+    if (!uid) return;
+    const seeds = createSeedTasks().slice(0, 5);
+    const path = `users/${uid}/tasks`;
+    try {
+      const batch = writeBatch(db);
+      for (const seed of seeds) {
+        const newId = generateSafeId('demo');
+        const ref = doc(db, 'users', uid, 'tasks', newId);
+        batch.set(ref, {
+          id: newId,
+          ownerId: uid,
+          title: seed.title.slice(0, MAX_TITLE_LEN),
+          description: seed.description.slice(0, MAX_DESC_LEN),
+          status: seed.status,
+          dueDate: sanitizeDateISO(seed.dueDate),
+          priority: seed.priority,
+          comments: sanitizeComments(
+            seed.comments.map((c) => ({
+              ...c,
+              id: generateSafeId('comment'),
+              author: defaultAuthor,
+            }))
+          ),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      showToast('Exemplos adicionados à sua conta.');
+    } catch (err) {
+      setError('Não foi possível adicionar as atividades de exemplo.');
+      handleFirestoreError(err, OperationType.WRITE, path);
+    }
+  }, [uid, defaultAuthor, showToast]);
 
   const exportTasksJSON = useCallback(() => {
     try {

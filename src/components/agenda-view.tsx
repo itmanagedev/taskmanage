@@ -207,7 +207,7 @@ export function AgendaView({
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Desconectar</span>
+                <span>Pausar sessão</span>
               </button>
             </div>
           </div>
@@ -541,7 +541,7 @@ export function AgendaView({
                                     : 'text-[var(--text-secondary)]'
                                 }
                               >
-                                {isGoogle ? 'Google Calendar' : 'Agenda Local'}
+                                {isGoogle ? 'Google Calendar' : 'Agenda Privada'}
                               </span>
 
                               {appt.attendees.length > 0 && (

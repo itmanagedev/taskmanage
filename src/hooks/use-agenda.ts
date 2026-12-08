@@ -1,11 +1,24 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
+  Timestamp,
+  collection,
+  deleteDoc,
+  doc,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+import { OperationType, db, handleFirestoreError } from '@/src/services/firebase';
+import {
   clearGoogleAccessToken,
   getGoogleAccessToken,
-  initGoogleAuth,
   signInWithGoogle,
-  signOutGoogle,
+  subscribeGoogleAccessToken,
 } from '@/src/services/google-auth';
 import {
   GoogleWorkspaceAuthError,
@@ -22,59 +35,47 @@ import {
   AppointmentSource,
   SendMeetEmailValues,
 } from '@/src/types/agenda';
-import { addDaysISO, getTodayISO, parseISODate } from '@/src/utils/date-utils';
+import { getTodayISO, parseISODate } from '@/src/utils/date-utils';
 
-const LOCAL_AGENDA_STORAGE_KEY = 'diakanban:appointments:v1';
+const MAX_TITLE_LEN = 200;
+const MAX_DESC_LEN = 2000;
+const MAX_ATTENDEES = 20;
+const MAX_EMAIL_LEN = 160;
+const MAX_MEET_LINK_LEN = 500;
 
-/** Cria compromissos iniciais locais de exemplo ancorados na data atual */
-function createSeedAppointments(): Appointment[] {
-  const today = getTodayISO();
-  const nowISO = new Date().toISOString();
-  return [
-    {
-      id: 'local-appt-1',
-      title: 'Alinhamento rápido da semana',
-      description: 'Revisar prioridades em andamento e definir entregas da semana.',
-      date: today,
-      startTime: '10:00',
-      endTime: '10:30',
-      attendees: [],
-      meetLink: '',
-      source: AppointmentSource.LOCAL,
-      updatedAt: nowISO,
-    },
-    {
-      id: 'local-appt-2',
-      title: 'Call de acompanhamento com cliente',
-      description: 'Apresentar cronograma atualizado e tirar dúvidas sobre próximas etapas.',
-      date: addDaysISO(today, 1),
-      startTime: '14:30',
-      endTime: '15:15',
-      attendees: [],
-      meetLink: '',
-      source: AppointmentSource.LOCAL,
-      updatedAt: nowISO,
-    },
-  ];
-}
-
-function generateLocalAppointmentId(): string {
+function generateSafeAppointmentId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `local-appt-${crypto.randomUUID()}`;
+    return `appt-${crypto.randomUUID()}`.slice(0, 128);
   }
-  return `local-appt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return `appt-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`.slice(0, 128);
 }
 
-function isValidLocalAppointment(item: unknown): item is Appointment {
-  if (!item || typeof item !== 'object') return false;
-  const candidate = item as Record<string, unknown>;
-  return (
-    typeof candidate.id === 'string' &&
-    typeof candidate.title === 'string' &&
-    typeof candidate.date === 'string' &&
-    typeof candidate.startTime === 'string' &&
-    typeof candidate.endTime === 'string'
-  );
+function timestampToISO(value: unknown): string {
+  if (value instanceof Timestamp) return value.toDate().toISOString();
+  if (
+    value &&
+    typeof value === 'object' &&
+    'toDate' in value &&
+    typeof (value as { toDate: unknown }).toDate === 'function'
+  ) {
+    return (value as { toDate: () => Date }).toDate().toISOString();
+  }
+  return typeof value === 'string' ? value : new Date().toISOString();
+}
+
+function sanitizeTimeHHMM(val: string, fallback: string): string {
+  return /^\d{2}:\d{2}$/.test(val) ? val : fallback;
+}
+
+function sanitizeDateISO(val: string): string {
+  return /^\d{4}-\d{2}-\d{2}$/.test(val) ? val : getTodayISO();
+}
+
+function sanitizeAttendees(list: string[]): string[] {
+  return list
+    .map((e) => e.trim().slice(0, MAX_EMAIL_LEN))
+    .filter(Boolean)
+    .slice(0, MAX_ATTENDEES);
 }
 
 export interface UseAgendaReturn {
@@ -89,8 +90,8 @@ export interface UseAgendaReturn {
   clearAgendaError: () => void;
   clearAgendaFeedback: () => void;
   notifyAgendaFeedback: (msg: string) => void;
-  connectGoogle: (referenceISO?: string) => Promise<void>;
-  disconnectGoogle: () => Promise<void>;
+  connectWorkspace: (referenceISO?: string) => Promise<void>;
+  disconnectWorkspaceToken: () => void;
   syncGoogleCalendar: (referenceISO: string) => Promise<void>;
   generateInstantMeetLink: () => Promise<string>;
   saveAppointment: (
@@ -102,86 +103,104 @@ export interface UseAgendaReturn {
 }
 
 /**
- * Hook de gerenciamento da agenda de compromissos, reuniões e calls
- * integrando armazenamento local com Google Calendar, Google Meet e Gmail.
+ * Hook da agenda de compromissos e reuniões:
+ * - Compromissos privados salvos em `/users/{uid}/appointments` (Firestore isolado por usuário)
+ * - Compromissos do Google Calendar, Google Meet e Gmail sincronizados quando o token Workspace está ativo em memória
  */
-export function useAgenda(): UseAgendaReturn {
-  const [localAppointments, setLocalAppointments] = useState<Appointment[]>([]);
+export function useAgenda(user: User | null, profileReady: boolean): UseAgendaReturn {
+  const [cloudAppointments, setCloudAppointments] = useState<Appointment[]>([]);
   const [googleAppointments, setGoogleAppointments] = useState<Appointment[]>([]);
-  const [googleUser, setGoogleUser] = useState<User | null>(null);
-  const [isGoogleConnected, setIsGoogleConnected] = useState<boolean>(false);
+  const [hasWorkspaceToken, setHasWorkspaceToken] = useState<boolean>(() =>
+    Boolean(getGoogleAccessToken())
+  );
   const [isAuthenticating, setIsAuthenticating] = useState<boolean>(false);
   const [isSyncingCalendar, setIsSyncingCalendar] = useState<boolean>(false);
   const [isBusyAction, setIsBusyAction] = useState<boolean>(false);
   const [agendaError, setAgendaError] = useState<string | null>(null);
   const [agendaFeedback, setAgendaFeedback] = useState<string | null>(null);
 
+  const uid = user?.uid ?? null;
+
   const notifyAgendaFeedback = useCallback((msg: string) => {
     setAgendaFeedback(msg);
   }, []);
 
-  // Limpa feedback automaticamente após 4 segundos
   useEffect(() => {
     if (!agendaFeedback) return;
     const timer = window.setTimeout(() => setAgendaFeedback(null), 4000);
     return () => window.clearTimeout(timer);
   }, [agendaFeedback]);
 
-  // Carrega compromissos locais do localStorage
+  // Observa o token de acesso do Google Workspace em memória
   useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(LOCAL_AGENDA_STORAGE_KEY);
-      if (!raw) {
-        const seeded = createSeedAppointments();
-        setLocalAppointments(seeded);
-        window.localStorage.setItem(LOCAL_AGENDA_STORAGE_KEY, JSON.stringify(seeded));
-      } else {
-        const parsed: unknown = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          setLocalAppointments(
-            parsed.filter(isValidLocalAppointment).map((a) => ({
-              ...a,
-              attendees: Array.isArray(a.attendees) ? a.attendees : [],
-              meetLink: typeof a.meetLink === 'string' ? a.meetLink : '',
-              source: AppointmentSource.LOCAL,
-            }))
-          );
-        }
-      }
-    } catch {
-      setLocalAppointments(createSeedAppointments());
-    }
-  }, []);
-
-  const persistLocal = useCallback((next: Appointment[]) => {
-    try {
-      window.localStorage.setItem(LOCAL_AGENDA_STORAGE_KEY, JSON.stringify(next));
-    } catch (err) {
-      console.error('Erro ao salvar agenda local:', err);
-    }
-  }, []);
-
-  // Observa estado de autenticação do Firebase Auth
-  useEffect(() => {
-    const unsubscribe = initGoogleAuth(
-      (session) => {
-        setGoogleUser(session.user);
-        setIsGoogleConnected(true);
-      },
-      () => {
-        setGoogleUser(null);
-        setIsGoogleConnected(false);
+    setHasWorkspaceToken(Boolean(getGoogleAccessToken()));
+    return subscribeGoogleAccessToken((token) => {
+      setHasWorkspaceToken(Boolean(token));
+      if (!token) {
         setGoogleAppointments([]);
       }
-    );
-    return unsubscribe;
+    });
   }, []);
+
+  // Assina em tempo real a subcoleção isolada `/users/{uid}/appointments` no Firestore
+  useEffect(() => {
+    if (!uid || !profileReady) {
+      setCloudAppointments([]);
+      setGoogleAppointments([]);
+      return;
+    }
+
+    const collectionPath = `users/${uid}/appointments`;
+    const apptQuery = query(
+      collection(db, 'users', uid, 'appointments'),
+      where('ownerId', '==', uid),
+      limit(100)
+    );
+
+    const unsubscribe = onSnapshot(
+      apptQuery,
+      (snapshot) => {
+        const items: Appointment[] = snapshot.docs.map((docSnap) => {
+          const data = docSnap.data();
+          return {
+            id: typeof data.id === 'string' ? data.id : docSnap.id,
+            title: typeof data.title === 'string' ? data.title : 'Compromisso',
+            description: typeof data.description === 'string' ? data.description : '',
+            date: sanitizeDateISO(typeof data.date === 'string' ? data.date : ''),
+            startTime: sanitizeTimeHHMM(
+              typeof data.startTime === 'string' ? data.startTime : '',
+              '09:00'
+            ),
+            endTime: sanitizeTimeHHMM(
+              typeof data.endTime === 'string' ? data.endTime : '',
+              '10:00'
+            ),
+            attendees: Array.isArray(data.attendees)
+              ? data.attendees.filter((a): a is string => typeof a === 'string')
+              : [],
+            meetLink: typeof data.meetLink === 'string' ? data.meetLink : '',
+            source: AppointmentSource.LOCAL,
+            updatedAt: timestampToISO(data.updatedAt),
+          };
+        });
+        setCloudAppointments(items);
+      },
+      (err) => {
+        setAgendaError('Não foi possível sincronizar seus compromissos salvos.');
+        try {
+          handleFirestoreError(err, OperationType.LIST, collectionPath);
+        } catch {
+          // Log estruturado já emitido
+        }
+      }
+    );
+
+    return unsubscribe;
+  }, [uid, profileReady]);
 
   const handleWorkspaceError = useCallback((err: unknown, fallback: string) => {
     if (err instanceof GoogleWorkspaceAuthError) {
       clearGoogleAccessToken();
-      setIsGoogleConnected(false);
-      setGoogleUser(null);
       setAgendaError(err.message);
       return;
     }
@@ -192,10 +211,7 @@ export function useAgenda(): UseAgendaReturn {
   const syncGoogleCalendar = useCallback(
     async (referenceISO: string) => {
       const token = getGoogleAccessToken();
-      if (!token) {
-        setIsGoogleConnected(false);
-        return;
-      }
+      if (!token) return;
 
       setIsSyncingCalendar(true);
       setAgendaError(null);
@@ -224,21 +240,28 @@ export function useAgenda(): UseAgendaReturn {
     [handleWorkspaceError]
   );
 
-  const connectGoogle = useCallback(
+  // Sincroniza automaticamente o Google Calendar quando o usuário entra com token Workspace ativo
+  useEffect(() => {
+    if (uid && hasWorkspaceToken) {
+      void syncGoogleCalendar(getTodayISO());
+    }
+  }, [uid, hasWorkspaceToken, syncGoogleCalendar]);
+
+  const connectWorkspace = useCallback(
     async (referenceISO = getTodayISO()) => {
       setIsAuthenticating(true);
       setAgendaError(null);
       try {
-        const session = await signInWithGoogle();
-        setGoogleUser(session.user);
-        setIsGoogleConnected(true);
-        notifyAgendaFeedback('Conta Google conectada com sucesso.');
-        await syncGoogleCalendar(referenceISO);
+        const session = await signInWithGoogle(true);
+        if (session.accessToken) {
+          notifyAgendaFeedback('Google Calendar, Meet e Gmail prontos para uso.');
+          await syncGoogleCalendar(referenceISO);
+        }
       } catch (err) {
         const message =
           err instanceof Error && err.message.includes('popup-closed-by-user')
-            ? 'Conexão cancelada antes de concluir o login.'
-            : 'Não foi possível conectar com a conta Google. Tente novamente.';
+            ? 'Autorização cancelada antes de concluir.'
+            : 'Não foi possível renovar a conexão com o Google Workspace.';
         setAgendaError(message);
       } finally {
         setIsAuthenticating(false);
@@ -247,24 +270,17 @@ export function useAgenda(): UseAgendaReturn {
     [notifyAgendaFeedback, syncGoogleCalendar]
   );
 
-  const disconnectGoogle = useCallback(async () => {
-    try {
-      await signOutGoogle();
-      setGoogleUser(null);
-      setIsGoogleConnected(false);
-      setGoogleAppointments([]);
-      notifyAgendaFeedback('Conta Google desconectada.');
-    } catch {
-      setAgendaError('Não foi possível desconectar a conta Google.');
-    }
+  const disconnectWorkspaceToken = useCallback(() => {
+    clearGoogleAccessToken();
+    setGoogleAppointments([]);
+    notifyAgendaFeedback('Integração do Google Calendar/Meet pausada nesta sessão.');
   }, [notifyAgendaFeedback]);
 
   const generateInstantMeetLink = useCallback(async (): Promise<string> => {
     const token = getGoogleAccessToken();
     if (!token) {
-      setIsGoogleConnected(false);
       throw new GoogleWorkspaceAuthError(
-        'Conecte sua conta Google para gerar um link real do Google Meet.'
+        'Ative a conexão Google Workspace na aba Reuniões e Calls para gerar um link do Google Meet.'
       );
     }
 
@@ -287,6 +303,10 @@ export function useAgenda(): UseAgendaReturn {
       values: AppointmentFormValues,
       existing?: Appointment | null
     ): Promise<Appointment> => {
+      if (!uid) {
+        throw new Error('Usuário não autenticado.');
+      }
+
       setIsBusyAction(true);
       setAgendaError(null);
       try {
@@ -316,50 +336,79 @@ export function useAgenda(): UseAgendaReturn {
           return created;
         }
 
-        // Persistência na agenda local
-        const nowISO = new Date().toISOString();
+        // Persistência privada no Firestore `/users/{uid}/appointments`
+        const safeTitle = values.title.trim().slice(0, MAX_TITLE_LEN);
+        const safeDesc = values.description.trim().slice(0, MAX_DESC_LEN);
+        const safeDate = sanitizeDateISO(values.date);
+        const safeStart = sanitizeTimeHHMM(values.startTime, '09:00');
+        const safeEnd = sanitizeTimeHHMM(values.endTime, '10:00');
+        const safeAttendees = sanitizeAttendees(values.attendees);
+        const safeMeetLink = values.meetLink.trim().slice(0, MAX_MEET_LINK_LEN);
+
         if (existing) {
-          const updatedLocal: Appointment = {
+          const path = `users/${uid}/appointments/${existing.id}`;
+          try {
+            await updateDoc(doc(db, 'users', uid, 'appointments', existing.id), {
+              title: safeTitle,
+              description: safeDesc,
+              date: safeDate,
+              startTime: safeStart,
+              endTime: safeEnd,
+              attendees: safeAttendees,
+              meetLink: safeMeetLink,
+              updatedAt: serverTimestamp(),
+            });
+          } catch (err) {
+            handleFirestoreError(err, OperationType.UPDATE, path);
+          }
+          notifyAgendaFeedback('Compromisso atualizado na sua agenda.');
+          return {
             ...existing,
-            title: values.title.trim(),
-            description: values.description.trim(),
-            date: values.date,
-            startTime: values.startTime,
-            endTime: values.endTime,
-            attendees: values.attendees,
-            meetLink: values.meetLink.trim(),
-            updatedAt: nowISO,
+            title: safeTitle,
+            description: safeDesc,
+            date: safeDate,
+            startTime: safeStart,
+            endTime: safeEnd,
+            attendees: safeAttendees,
+            meetLink: safeMeetLink,
+            updatedAt: new Date().toISOString(),
           };
-          setLocalAppointments((prev) => {
-            const next = prev.map((item) =>
-              item.id === existing.id ? updatedLocal : item
-            );
-            persistLocal(next);
-            return next;
-          });
-          notifyAgendaFeedback('Compromisso atualizado na agenda.');
-          return updatedLocal;
         }
 
-        const createdLocal: Appointment = {
-          id: generateLocalAppointmentId(),
-          title: values.title.trim(),
-          description: values.description.trim(),
-          date: values.date,
-          startTime: values.startTime,
-          endTime: values.endTime,
-          attendees: values.attendees,
-          meetLink: values.meetLink.trim(),
+        const newId = generateSafeAppointmentId();
+        const path = `users/${uid}/appointments/${newId}`;
+        try {
+          await setDoc(doc(db, 'users', uid, 'appointments', newId), {
+            id: newId,
+            ownerId: uid,
+            title: safeTitle,
+            description: safeDesc,
+            date: safeDate,
+            startTime: safeStart,
+            endTime: safeEnd,
+            attendees: safeAttendees,
+            meetLink: safeMeetLink,
+            source: 'local',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, path);
+        }
+
+        notifyAgendaFeedback('Compromisso salvo na sua agenda.');
+        return {
+          id: newId,
+          title: safeTitle,
+          description: safeDesc,
+          date: safeDate,
+          startTime: safeStart,
+          endTime: safeEnd,
+          attendees: safeAttendees,
+          meetLink: safeMeetLink,
           source: AppointmentSource.LOCAL,
-          updatedAt: nowISO,
+          updatedAt: new Date().toISOString(),
         };
-        setLocalAppointments((prev) => {
-          const next = [...prev, createdLocal];
-          persistLocal(next);
-          return next;
-        });
-        notifyAgendaFeedback('Compromisso agendado com sucesso.');
-        return createdLocal;
       } catch (err) {
         handleWorkspaceError(err, 'Não foi possível salvar o compromisso.');
         throw err;
@@ -367,11 +416,12 @@ export function useAgenda(): UseAgendaReturn {
         setIsBusyAction(false);
       }
     },
-    [handleWorkspaceError, notifyAgendaFeedback, persistLocal]
+    [uid, handleWorkspaceError, notifyAgendaFeedback]
   );
 
   const removeAppointment = useCallback(
     async (appointment: Appointment): Promise<void> => {
+      if (!uid) return;
       setIsBusyAction(true);
       setAgendaError(null);
       try {
@@ -391,12 +441,13 @@ export function useAgenda(): UseAgendaReturn {
           return;
         }
 
-        setLocalAppointments((prev) => {
-          const next = prev.filter((item) => item.id !== appointment.id);
-          persistLocal(next);
-          return next;
-        });
-        notifyAgendaFeedback('Compromisso removido da agenda.');
+        const path = `users/${uid}/appointments/${appointment.id}`;
+        try {
+          await deleteDoc(doc(db, 'users', uid, 'appointments', appointment.id));
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, path);
+        }
+        notifyAgendaFeedback('Compromisso removido da sua agenda.');
       } catch (err) {
         handleWorkspaceError(err, 'Não foi possível remover o compromisso.');
         throw err;
@@ -404,16 +455,15 @@ export function useAgenda(): UseAgendaReturn {
         setIsBusyAction(false);
       }
     },
-    [handleWorkspaceError, notifyAgendaFeedback, persistLocal]
+    [uid, handleWorkspaceError, notifyAgendaFeedback]
   );
 
   const sendMeetEmail = useCallback(
     async (payload: SendMeetEmailValues): Promise<void> => {
       const token = getGoogleAccessToken();
       if (!token) {
-        setIsGoogleConnected(false);
         throw new GoogleWorkspaceAuthError(
-          'Conecte sua conta Google para enviar o link do Google Meet por e-mail.'
+          'Ative a conexão Google Workspace para enviar o link do Google Meet por e-mail.'
         );
       }
 
@@ -436,19 +486,18 @@ export function useAgenda(): UseAgendaReturn {
     [handleWorkspaceError, notifyAgendaFeedback]
   );
 
-  // Combina e ordena cronologicamente compromissos locais e do Google Calendar
   const appointments = useMemo(() => {
-    return [...localAppointments, ...googleAppointments].sort((a, b) => {
+    return [...cloudAppointments, ...googleAppointments].sort((a, b) => {
       const dateCmp = a.date.localeCompare(b.date);
       if (dateCmp !== 0) return dateCmp;
       return a.startTime.localeCompare(b.startTime);
     });
-  }, [localAppointments, googleAppointments]);
+  }, [cloudAppointments, googleAppointments]);
 
   return {
     appointments,
-    googleUser,
-    isGoogleConnected,
+    googleUser: user,
+    isGoogleConnected: hasWorkspaceToken,
     isAuthenticating,
     isSyncingCalendar,
     isBusyAction,
@@ -457,8 +506,8 @@ export function useAgenda(): UseAgendaReturn {
     clearAgendaError: () => setAgendaError(null),
     clearAgendaFeedback: () => setAgendaFeedback(null),
     notifyAgendaFeedback,
-    connectGoogle,
-    disconnectGoogle,
+    connectWorkspace,
+    disconnectWorkspaceToken,
     syncGoogleCalendar,
     generateInstantMeetLink,
     saveAppointment,

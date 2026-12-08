@@ -1,15 +1,13 @@
-import { getApp, getApps, initializeApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
   User,
-  getAuth,
   onAuthStateChanged,
   signInWithPopup,
 } from 'firebase/auth';
-import firebaseConfig from '@/firebase-applet-config.json';
+import { auth } from '@/src/services/firebase';
 
 /**
- * Escopos mínimos necessários do Google Workspace:
+ * Escopos mínimos necessários do Google Workspace preservados no provedor:
  * - Calendar Events: visualizar e gerenciar compromissos
  * - Meet Space Created: criar salas e links do Google Meet
  * - Gmail Send: enviar convite/link da reunião por e-mail
@@ -20,75 +18,89 @@ export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/gmail.send',
 ] as const;
 
-const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-const auth = getAuth(app);
-
 const provider = new GoogleAuthProvider();
 for (const scope of WORKSPACE_SCOPES) {
   provider.addScope(scope);
 }
-provider.setCustomParameters({ prompt: 'consent' });
+provider.setCustomParameters({ prompt: 'select_account' });
 
 // Cache estritamente em memória (nunca persistir access token em localStorage/sessionStorage)
-let isSigningIn = false;
 let cachedAccessToken: string | null = null;
+const tokenListeners = new Set<(token: string | null) => void>();
+
+function notifyTokenChange(token: string | null): void {
+  cachedAccessToken = token;
+  for (const listener of tokenListeners) {
+    listener(token);
+  }
+}
 
 export interface GoogleAuthSession {
   user: User;
-  accessToken: string;
+  accessToken: string | null;
+}
+
+/** Assina alterações no estado do token de acesso Google Workspace em memória */
+export function subscribeGoogleAccessToken(
+  listener: (token: string | null) => void
+): () => void {
+  tokenListeners.add(listener);
+  return () => {
+    tokenListeners.delete(listener);
+  };
 }
 
 /**
- * Observa o estado de autenticação do Firebase e limpa o token em memória ao sair.
+ * Observa o estado de autenticação do Firebase Auth.
+ * Garante limpeza imediata do token em memória ao sair da conta.
  */
-export function initGoogleAuth(
-  onAuthSuccess?: (session: GoogleAuthSession) => void,
-  onAuthRequired?: () => void
+export function subscribeAuthState(
+  callback: (user: User | null) => void
 ): () => void {
   return onAuthStateChanged(auth, (user: User | null) => {
-    if (user && cachedAccessToken) {
-      onAuthSuccess?.({ user, accessToken: cachedAccessToken });
-    } else if (!isSigningIn) {
-      cachedAccessToken = null;
-      onAuthRequired?.();
+    if (!user) {
+      notifyTokenChange(null);
     }
+    callback(user);
   });
 }
 
 /**
- * Executa o login com conta Google via popup e armazena o token de acesso apenas em memória.
+ * Executa o login com conta Google via popup.
+ * Solicita permissão Workspace e mantém o accessToken estritamente em memória.
  */
-export async function signInWithGoogle(): Promise<GoogleAuthSession> {
-  try {
-    isSigningIn = true;
-    const result = await signInWithPopup(auth, provider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      throw new Error('Não foi possível obter a autorização de acesso da conta Google.');
-    }
-
-    cachedAccessToken = credential.accessToken;
-    return {
-      user: result.user,
-      accessToken: cachedAccessToken,
-    };
-  } finally {
-    isSigningIn = false;
+export async function signInWithGoogle(forceConsent = false): Promise<GoogleAuthSession> {
+  const activeProvider = new GoogleAuthProvider();
+  for (const scope of WORKSPACE_SCOPES) {
+    activeProvider.addScope(scope);
   }
+  activeProvider.setCustomParameters({
+    prompt: forceConsent ? 'consent select_account' : 'select_account',
+  });
+
+  const result = await signInWithPopup(auth, activeProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  const accessToken = credential?.accessToken ?? null;
+  notifyTokenChange(accessToken);
+
+  return {
+    user: result.user,
+    accessToken,
+  };
 }
 
-/** Retorna o token de acesso em memória, quando ativo */
+/** Retorna o token de acesso Google Workspace em memória, quando ativo */
 export function getGoogleAccessToken(): string | null {
   return cachedAccessToken;
 }
 
-/** Limpa o token em memória caso a API retorne 401 (sessão expirada) */
+/** Limpa o token em memória caso uma API do Workspace retorne 401 */
 export function clearGoogleAccessToken(): void {
-  cachedAccessToken = null;
+  notifyTokenChange(null);
 }
 
-/** Encerra a sessão Google e limpa o token em memória */
+/** Encerra a sessão no Firebase Auth e limpa o token em memória */
 export async function signOutGoogle(): Promise<void> {
-  cachedAccessToken = null;
+  notifyTokenChange(null);
   await auth.signOut();
 }

@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { User } from 'firebase/auth';
 import {
   CalendarCheck2,
   CalendarDays,
@@ -7,8 +8,11 @@ import {
   ChevronRight,
   Columns3,
   Download,
+  LogOut,
   Moon,
   RotateCcw,
+  Shield,
+  ShieldCheck,
   Sun,
   Video,
   X,
@@ -24,6 +28,12 @@ import {
 } from '@/src/utils/date-utils';
 
 export interface SidebarNavProps {
+  /** Usuário autenticado na sessão atual */
+  user: User;
+  /** Indica se o usuário atual possui permissão de administrador */
+  isAdmin: boolean;
+  /** Quantidade de solicitações de acesso pendentes (somente para admins) */
+  pendingAccessCount: number;
   /** Lista completa de tarefas para contadores e marcações no mini calendário */
   tasks: Task[];
   /** Lista de compromissos/reuniões agendados para contador e marcações no calendário */
@@ -46,8 +56,12 @@ export interface SidebarNavProps {
   onToggleTheme: () => void;
   /** Callback para exportar backup JSON */
   onExportJSON: () => void;
-  /** Callback para restaurar atividades de exemplo */
+  /** Callback para adicionar atividades de exemplo */
   onResetDemo: () => void;
+  /** Callback para abrir o painel de conta e permissões */
+  onOpenPermissions: () => void;
+  /** Callback para encerrar sessão */
+  onSignOut: () => void;
 }
 
 const MINI_WEEKDAYS = ['S', 'T', 'Q', 'Q', 'S', 'S', 'D'];
@@ -57,6 +71,9 @@ const MINI_WEEKDAYS = ['S', 'T', 'Q', 'Q', 'S', 'S', 'D'];
  * mini calendário interativo, resumo numérico e preferências.
  */
 export function SidebarNav({
+  user,
+  isAdmin,
+  pendingAccessCount,
   tasks,
   appointments,
   viewMode,
@@ -69,7 +86,11 @@ export function SidebarNav({
   onToggleTheme,
   onExportJSON,
   onResetDemo,
+  onOpenPermissions,
+  onSignOut,
 }: SidebarNavProps) {
+  const userName = user.displayName || user.email?.split('@')[0] || 'Usuário';
+  const userInitial = userName.charAt(0).toUpperCase();
   const todayISO = getTodayISO();
   const initialDate = parseISODate(todayISO);
   const [calendarYear, setCalendarYear] = useState(initialDate.getFullYear());
@@ -122,7 +143,13 @@ export function SidebarNav({
     setCalendarMonth(next.getMonth());
   };
 
-  const navItems = [
+  const navItems: {
+    id: ViewMode;
+    label: string;
+    Icon: typeof Columns3;
+    count: number;
+    highlightCount?: boolean;
+  }[] = [
     {
       id: ViewMode.KANBAN_STATUS,
       label: 'Quadro Kanban',
@@ -153,6 +180,17 @@ export function SidebarNav({
       Icon: CheckSquare,
       count: summary.done,
     },
+    ...(isAdmin
+      ? [
+          {
+            id: ViewMode.ADMIN_USERS,
+            label: 'Gestão de Acessos',
+            Icon: Shield,
+            count: pendingAccessCount,
+            highlightCount: pendingAccessCount > 0,
+          },
+        ]
+      : []),
   ];
 
   const sidebarContent = (
@@ -176,7 +214,7 @@ export function SidebarNav({
       <div className="flex-1 overflow-y-auto px-4 py-5 space-y-6">
         {/* Navegação principal */}
         <nav aria-label="Visualizações principais" className="space-y-1">
-          {navItems.map(({ id, label, Icon, count }) => {
+          {navItems.map(({ id, label, Icon, count, highlightCount }) => {
             const isActive = viewMode === id;
             return (
               <button
@@ -196,7 +234,13 @@ export function SidebarNav({
                   <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
                   <span className="truncate">{label}</span>
                 </span>
-                <span className="font-mono-tabular text-xs opacity-80 shrink-0">
+                <span
+                  className={`font-mono-tabular text-xs shrink-0 ${
+                    highlightCount && !isActive
+                      ? 'font-semibold text-amber-600 dark:text-amber-400'
+                      : 'opacity-80'
+                  }`}
+                >
                   {String(count).padStart(2, '0')}
                 </span>
               </button>
@@ -311,43 +355,101 @@ export function SidebarNav({
         </div>
       </div>
 
-      {/* Rodapé com utilitários reais do usuário */}
-      <div className="p-4 border-t border-[var(--border-hairline)] space-y-1 shrink-0">
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] rounded-lg transition-colors whitespace-nowrap"
-        >
-          {theme === 'light' ? (
-            <>
-              <Moon className="w-4 h-4 shrink-0" aria-hidden="true" />
-              Modo escuro
-            </>
-          ) : (
-            <>
-              <Sun className="w-4 h-4 shrink-0" aria-hidden="true" />
-              Modo claro
-            </>
-          )}
-        </button>
+      {/* Rodapé com perfil do usuário autenticado, permissões e utilitários */}
+      <div className="p-3.5 border-t border-[var(--border-hairline)] space-y-2 shrink-0">
+        {/* Cartão compacto da conta conectada */}
+        <div className="flex items-center justify-between gap-2 px-2 py-2 rounded-lg bg-[var(--bg-subtle)]/70">
+          <button
+            type="button"
+            onClick={() => {
+              onOpenPermissions();
+              onCloseMobile();
+            }}
+            title="Ver conta e permissões"
+            className="flex items-center gap-2.5 min-w-0 flex-1 text-left rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+          >
+            {user.photoURL ? (
+              <img
+                src={user.photoURL}
+                alt={userName}
+                referrerPolicy="no-referrer"
+                className="w-8 h-8 rounded-full object-cover border border-[var(--border-hairline)] shrink-0"
+              />
+            ) : (
+              <div className="w-8 h-8 rounded-full bg-[var(--accent-primary)] text-white font-display font-semibold text-xs flex items-center justify-center shrink-0">
+                {userInitial}
+              </div>
+            )}
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                {userName}
+              </p>
+              <p className="text-[11px] text-[var(--text-muted)] truncate">
+                {isAdmin ? 'Administrador' : user.email}
+              </p>
+            </div>
+          </button>
 
-        <button
-          type="button"
-          onClick={onExportJSON}
-          className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] rounded-lg transition-colors whitespace-nowrap"
-        >
-          <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
-          Exportar backup
-        </button>
+          <button
+            type="button"
+            onClick={onSignOut}
+            aria-label="Sair da conta"
+            title="Sair da conta"
+            className="p-1.5 rounded-md text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors shrink-0"
+          >
+            <LogOut className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
 
-        <button
-          type="button"
-          onClick={onResetDemo}
-          className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] rounded-lg transition-colors whitespace-nowrap"
-        >
-          <RotateCcw className="w-4 h-4 shrink-0" aria-hidden="true" />
-          Restaurar exemplos
-        </button>
+        <div className="space-y-0.5">
+          <button
+            type="button"
+            onClick={() => {
+              onOpenPermissions();
+              onCloseMobile();
+            }}
+            className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] rounded-lg transition-colors whitespace-nowrap"
+          >
+            <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            Permissões e conta
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] rounded-lg transition-colors whitespace-nowrap"
+          >
+            {theme === 'light' ? (
+              <>
+                <Moon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                Modo escuro
+              </>
+            ) : (
+              <>
+                <Sun className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                Modo claro
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onExportJSON}
+            className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] rounded-lg transition-colors whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            Exportar backup
+          </button>
+
+          <button
+            type="button"
+            onClick={onResetDemo}
+            className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] rounded-lg transition-colors whitespace-nowrap"
+          >
+            <RotateCcw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            Carregar exemplos
+          </button>
+        </div>
       </div>
     </div>
   );
