@@ -2,6 +2,7 @@ import {
   GoogleAuthProvider,
   User,
   onAuthStateChanged,
+  reauthenticateWithPopup,
   signInWithPopup,
 } from 'firebase/auth';
 import { auth } from '@/src/services/firebase';
@@ -17,12 +18,6 @@ export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/meetings.space.created',
   'https://www.googleapis.com/auth/gmail.send',
 ] as const;
-
-const provider = new GoogleAuthProvider();
-for (const scope of WORKSPACE_SCOPES) {
-  provider.addScope(scope);
-}
-provider.setCustomParameters({ prompt: 'select_account' });
 
 // Cache estritamente em memória (nunca persistir access token em localStorage/sessionStorage)
 let cachedAccessToken: string | null = null;
@@ -66,22 +61,35 @@ export function subscribeAuthState(
 }
 
 /**
- * Executa o login com conta Google via popup.
- * Solicita permissão Workspace e mantém o accessToken estritamente em memória.
+ * Executa autenticação com conta Google via popup.
+ * - `includeWorkspaceScopes = false`: login básico rápido (sem exigir escopos sensíveis na entrada).
+ * - `includeWorkspaceScopes = true`: solicita escopos do Google Calendar, Meet e Gmail para a aba de Agenda.
  */
-export async function signInWithGoogle(forceConsent = false): Promise<GoogleAuthSession> {
+export async function signInWithGoogle(
+  forceConsent = false,
+  includeWorkspaceScopes = true
+): Promise<GoogleAuthSession> {
   const activeProvider = new GoogleAuthProvider();
-  for (const scope of WORKSPACE_SCOPES) {
-    activeProvider.addScope(scope);
+  if (includeWorkspaceScopes) {
+    for (const scope of WORKSPACE_SCOPES) {
+      activeProvider.addScope(scope);
+    }
   }
   activeProvider.setCustomParameters({
     prompt: forceConsent ? 'consent select_account' : 'select_account',
   });
 
-  const result = await signInWithPopup(auth, activeProvider);
+  // Se o usuário já está autenticado e está ativando o Google Workspace, reautentica na mesma sessão
+  const result =
+    includeWorkspaceScopes && auth.currentUser
+      ? await reauthenticateWithPopup(auth.currentUser, activeProvider)
+      : await signInWithPopup(auth, activeProvider);
+
   const credential = GoogleAuthProvider.credentialFromResult(result);
-  const accessToken = credential?.accessToken ?? null;
-  notifyTokenChange(accessToken);
+  const accessToken = includeWorkspaceScopes ? (credential?.accessToken ?? null) : null;
+  if (includeWorkspaceScopes) {
+    notifyTokenChange(accessToken);
+  }
 
   return {
     user: result.user,

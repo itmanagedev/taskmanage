@@ -112,9 +112,18 @@ export default function App() {
       const createdOrLoaded = await ensureUserProfile(user);
       setUserProfile(createdOrLoaded);
       setProfileReady(true);
-    } catch {
+    } catch (err) {
+      let detail = '';
+      if (err instanceof Error) {
+        try {
+          const parsed = JSON.parse(err.message) as { error?: string };
+          detail = parsed.error ? ` (${parsed.error})` : ` (${err.message})`;
+        } catch {
+          detail = err.message ? ` (${err.message})` : '';
+        }
+      }
       setAuthError(
-        'Não foi possível carregar o perfil da sua conta. Tente novamente em instantes.'
+        `Não foi possível carregar o perfil da sua conta${detail}. Tente novamente em instantes.`
       );
     }
   }, []);
@@ -367,18 +376,44 @@ export default function App() {
     return 'Histórico organizado por data de entrega';
   }, [viewMode, selectedDayFilter, todayISO]);
 
-  // Handlers de autenticação Google
+  // Handlers de autenticação Google (login básico separado dos escopos do Workspace)
   const handleGoogleSignIn = async () => {
     setIsSigningIn(true);
     setAuthError(null);
     try {
-      await signInWithGoogle(false);
+      await signInWithGoogle(false, false);
     } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code ?? '')
+          : '';
       const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('popup-closed-by-user') || msg.includes('cancelled-popup-request')) {
+      const host = typeof window !== 'undefined' ? window.location.hostname : '';
+
+      if (
+        code === 'auth/popup-closed-by-user' ||
+        code === 'auth/cancelled-popup-request' ||
+        msg.includes('popup-closed-by-user') ||
+        msg.includes('cancelled-popup-request')
+      ) {
         setAuthError('Login cancelado antes da conclusão. Tente novamente quando quiser.');
+      } else if (code === 'auth/unauthorized-domain' || msg.includes('unauthorized-domain')) {
+        setAuthError(
+          `O domínio "${host}" não está autorizado no Firebase Authentication (${code || 'auth/unauthorized-domain'}).`
+        );
+      } else if (code === 'auth/popup-blocked' || msg.includes('popup-blocked')) {
+        setAuthError(
+          `O navegador bloqueou a janela de login do Google. Libere popups para "${host}" e tente novamente.`
+        );
+      } else if (code === 'auth/operation-not-allowed') {
+        setAuthError(
+          'O provedor de login Google não está ativado no Firebase Authentication (auth/operation-not-allowed).'
+        );
       } else {
-        setAuthError('Não foi possível autenticar com o Google. Verifique se popups estão permitidos.');
+        const detail = code || msg;
+        setAuthError(
+          `Não foi possível autenticar com o Google${detail ? ` (${detail})` : ''}. Verifique se popups estão permitidos.`
+        );
       }
     } finally {
       setIsSigningIn(false);
