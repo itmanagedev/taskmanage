@@ -180,8 +180,8 @@ export default function App() {
     addTask,
     quickAddTask,
     updateTask,
+    moveTask,
     moveTaskStatus,
-    moveTaskDate,
     cycleTaskStatus,
     addComment,
     updateComment,
@@ -363,7 +363,7 @@ export default function App() {
     }
     if (viewMode === ViewMode.KANBAN_STATUS) {
       if (selectedDayFilter === 'all') {
-        return 'Exibindo todas as atividades por status';
+        return 'Arraste os cartões para reordenar ou mover entre colunas de status';
       }
       if (selectedDayFilter === 'overdue') {
         return 'Exibindo atividades pendentes com data anterior a hoje';
@@ -371,7 +371,7 @@ export default function App() {
       return `Filtrado para ${formatFullDayTitle(selectedDayFilter)}`;
     }
     if (viewMode === ViewMode.KANBAN_DAYS) {
-      return 'Arraste os cartões entre colunas para reagendar a data ou clique no status para avançar';
+      return 'Arraste os cartões entre dias para reagendar ou reordene dentro do mesmo dia';
     }
     return 'Histórico organizado por data de entrega';
   }, [viewMode, selectedDayFilter, todayISO]);
@@ -1022,7 +1022,7 @@ export default function App() {
                 <DailyKanbanBoard
                   tasks={visibleTasks}
                   weekDays={weekDays}
-                  onMoveDate={(id, newDate) => void moveTaskDate(id, newDate).catch(() => {})}
+                  onMoveTask={(id, params) => void moveTask(id, params).catch(() => {})}
                   onQuickAdd={(title, status, dueDate) =>
                     void quickAddTask(title, status, dueDate).catch(() => {})
                   }
@@ -1052,7 +1052,7 @@ export default function App() {
                 <KanbanBoard
                   tasks={visibleTasks}
                   defaultDueDate={activeDefaultDate}
-                  onMoveStatus={(id, status) => void moveTaskStatus(id, status).catch(() => {})}
+                  onMoveTask={(id, params) => void moveTask(id, params).catch(() => {})}
                   onQuickAdd={(title, status, dueDate) =>
                     void quickAddTask(title, status, dueDate).catch(() => {})
                   }

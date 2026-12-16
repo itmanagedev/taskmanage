@@ -145,6 +145,7 @@ service cloud.firestore {
           'dueDate',
           'priority',
           'comments',
+          'order',
           'createdAt',
           'updatedAt'
         ])
@@ -168,6 +169,7 @@ service cloud.firestore {
         && data.comments is list
         && data.comments.size() <= 50
         && (data.comments.size() == 0 || isValidCommentItem(data.comments[0]))
+        && (!('order' in data) || (data.order is number && data.order >= -1000000000 && data.order <= 1000000000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -383,13 +385,17 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && isApprovedUser(userId)
           && (
-            // Ação 1: Alterar status no Kanban
+            // Ação 1: Alterar status (com ou sem reordenação de posição no Kanban)
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
-            // Ação 2: Reagendar data no quadro por dias
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'order', 'updatedAt']) ||
+            // Ação 2: Reagendar data no quadro por dias (com ou sem reordenação)
             incoming().diff(existing()).affectedKeys().hasOnly(['dueDate', 'updatedAt']) ||
-            // Ação 3: Atualizar comentários de ações
+            incoming().diff(existing()).affectedKeys().hasOnly(['dueDate', 'order', 'updatedAt']) ||
+            // Ação 3: Reordenar posição do cartão dentro da mesma coluna
+            incoming().diff(existing()).affectedKeys().hasOnly(['order', 'updatedAt']) ||
+            // Ação 4: Atualizar comentários de ações
             incoming().diff(existing()).affectedKeys().hasOnly(['comments', 'updatedAt']) ||
-            // Ação 4: Editar detalhes completos da tarefa
+            // Ação 5: Editar detalhes completos da tarefa
             incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'status', 'dueDate', 'priority', 'updatedAt'])
           );
 

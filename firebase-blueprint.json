@@ -145,6 +145,10 @@
           "type": "array",
           "description": "Lista limitada (máx. 50) de comentários de ações na atividade."
         },
+        "order": {
+          "type": "number",
+          "description": "Posição numérica opcional para ordenação manual dos cartões nas colunas do Kanban."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

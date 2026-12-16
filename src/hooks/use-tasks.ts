@@ -37,6 +37,17 @@ export interface ToastFeedback {
   undoTask?: Task;
 }
 
+export interface MoveTaskParams {
+  /** Novo status (quando movido entre colunas de status) */
+  status?: TaskStatus;
+  /** Nova data YYYY-MM-DD (quando movido entre colunas de dias) */
+  dueDate?: string;
+  /** Nova posição numérica do cartão */
+  order: number;
+  /** Atualizações opcionais de rebalanceamento da coluna de destino */
+  rebalanceUpdates?: { id: string; order: number }[];
+}
+
 export interface UseTasksReturn {
   tasks: Task[];
   isLoading: boolean;
@@ -47,6 +58,7 @@ export interface UseTasksReturn {
   addTask: (values: TaskFormValues) => Promise<void>;
   quickAddTask: (title: string, status: TaskStatus, dueDate?: string) => Promise<void>;
   updateTask: (id: string, values: Partial<TaskFormValues>) => Promise<void>;
+  moveTask: (id: string, params: MoveTaskParams) => Promise<void>;
   moveTaskStatus: (id: string, newStatus: TaskStatus) => Promise<void>;
   moveTaskDate: (id: string, newDate: string) => Promise<void>;
   cycleTaskStatus: (id: string) => Promise<void>;
@@ -196,6 +208,7 @@ export function useTasks(user: User | null, profileReady: boolean): UseTasksRetu
                 ? data.priority
                 : TaskPriority.MEDIUM,
             comments,
+            order: typeof data.order === 'number' && Number.isFinite(data.order) ? data.order : undefined,
             createdAt: timestampToISO(data.createdAt),
             updatedAt: timestampToISO(data.updatedAt),
           };
@@ -228,6 +241,11 @@ export function useTasks(user: User | null, profileReady: boolean): UseTasksRetu
 
       const taskId = generateSafeId('task');
       const path = `users/${uid}/tasks/${taskId}`;
+      const sameStatusOrders = tasks
+        .filter((t) => t.status === values.status && typeof t.order === 'number')
+        .map((t) => t.order as number);
+      const nextOrder =
+        sameStatusOrders.length > 0 ? Math.max(...sameStatusOrders) + 1000 : 1000;
 
       try {
         await setDoc(doc(db, 'users', uid, 'tasks', taskId), {
@@ -239,6 +257,7 @@ export function useTasks(user: User | null, profileReady: boolean): UseTasksRetu
           dueDate: sanitizeDateISO(values.dueDate),
           priority: values.priority || TaskPriority.MEDIUM,
           comments: [],
+          order: nextOrder,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -248,7 +267,7 @@ export function useTasks(user: User | null, profileReady: boolean): UseTasksRetu
         handleFirestoreError(err, OperationType.CREATE, path);
       }
     },
-    [uid, showToast]
+    [uid, tasks, showToast]
   );
 
   const quickAddTask = useCallback(
@@ -296,11 +315,100 @@ export function useTasks(user: User | null, profileReady: boolean): UseTasksRetu
     [uid, tasks, showToast]
   );
 
+  /**
+   * Move e/ou reordena um cartão entre colunas ou entre cartões vizinhos
+   * com atualização otimista imediata na interface e persistência no Firestore.
+   */
+  const moveTask = useCallback(
+    async (id: string, params: MoveTaskParams): Promise<void> => {
+      if (!uid) return;
+      const existing = tasks.find((t) => t.id === id);
+      if (!existing) return;
+
+      const nextStatus = params.status ?? existing.status;
+      const nextDate = params.dueDate ? sanitizeDateISO(params.dueDate) : existing.dueDate;
+      const safeOrder = Math.max(-999_999_999, Math.min(999_999_999, params.order));
+
+      const statusChanged = nextStatus !== existing.status;
+      const dateChanged = nextDate !== existing.dueDate;
+      const orderChanged = existing.order !== safeOrder;
+      const hasRebalance = Boolean(params.rebalanceUpdates && params.rebalanceUpdates.length > 0);
+
+      if (!statusChanged && !dateChanged && !orderChanged && !hasRebalance) return;
+
+      // Atualização otimista imediata para fluidez sem salto visual
+      const rebalanceMap = new Map<string, number>();
+      if (params.rebalanceUpdates) {
+        for (const item of params.rebalanceUpdates) {
+          rebalanceMap.set(item.id, Math.max(-999_999_999, Math.min(999_999_999, item.order)));
+        }
+      }
+
+      setTasks((prev) =>
+        prev.map((task) => {
+          if (task.id === id) {
+            return {
+              ...task,
+              status: nextStatus,
+              dueDate: nextDate,
+              order: safeOrder,
+            };
+          }
+          const rebalanced = rebalanceMap.get(task.id);
+          if (rebalanced !== undefined) {
+            return { ...task, order: rebalanced };
+          }
+          return task;
+        })
+      );
+
+      // Monta payload estritamente aderente às ações permitidas em firestore.rules
+      const payload: Record<string, unknown> = {
+        order: safeOrder,
+        updatedAt: serverTimestamp(),
+      };
+      if (statusChanged) {
+        payload.status = nextStatus;
+      } else if (dateChanged) {
+        payload.dueDate = nextDate;
+      }
+
+      const path = `users/${uid}/tasks/${id}`;
+      try {
+        if (rebalanceMap.size > 0) {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'users', uid, 'tasks', id), payload);
+          for (const [siblingId, siblingOrder] of rebalanceMap.entries()) {
+            batch.update(doc(db, 'users', uid, 'tasks', siblingId), {
+              order: siblingOrder,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          await batch.commit();
+        } else {
+          await updateDoc(doc(db, 'users', uid, 'tasks', id), payload);
+        }
+
+        if (dateChanged) {
+          showToast('Data da tarefa reagendada.');
+        }
+      } catch (err) {
+        setError('Não foi possível mover a tarefa.');
+        handleFirestoreError(err, OperationType.UPDATE, path);
+      }
+    },
+    [uid, tasks, showToast]
+  );
+
   const moveTaskStatus = useCallback(
     async (id: string, newStatus: TaskStatus): Promise<void> => {
       if (!uid) return;
       const existing = tasks.find((t) => t.id === id);
       if (!existing || existing.status === newStatus) return;
+
+      setTasks((prev) =>
+        prev.map((task) => (task.id === id ? { ...task, status: newStatus } : task))
+      );
 
       const path = `users/${uid}/tasks/${id}`;
       try {
@@ -322,6 +430,10 @@ export function useTasks(user: User | null, profileReady: boolean): UseTasksRetu
       const cleanDate = sanitizeDateISO(newDate);
       const existing = tasks.find((t) => t.id === id);
       if (!existing || existing.dueDate === cleanDate) return;
+
+      setTasks((prev) =>
+        prev.map((task) => (task.id === id ? { ...task, dueDate: cleanDate } : task))
+      );
 
       const path = `users/${uid}/tasks/${id}`;
       try {
@@ -555,6 +667,7 @@ export function useTasks(user: User | null, profileReady: boolean): UseTasksRetu
     addTask,
     quickAddTask,
     updateTask,
+    moveTask,
     moveTaskStatus,
     moveTaskDate,
     cycleTaskStatus,

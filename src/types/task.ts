@@ -51,6 +51,8 @@ export interface Task {
   priority: TaskPriority;
   /** Histórico de comentários das ações registradas na atividade */
   comments: TaskComment[];
+  /** Posição numérica opcional para ordenação manual nas colunas do Kanban */
+  order?: number;
   /** Timestamp ISO de criação */
   createdAt: string;
   /** Timestamp ISO da última atualização */
